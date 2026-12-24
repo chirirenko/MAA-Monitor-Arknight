@@ -27,9 +27,10 @@
 - 自动挂机/自动点击可能违反游戏用户协议，请自行决定是否使用
 
 ## 反馈与问题
+
 - 请到 GitHub Issues 提交：https://github.com/chirirenko/MAA-Monitor-Arknight/issues
-- 提交前请说明：Windows 版本、MAA 版本、问题现象、复现步骤（可在 maa-monitor-state\logs 找日志）。
-- 注意：不要上传 mail-config.json、maa-monitor-config.json 或含个人邮箱/账号信息的截图。
+- 提交前请说明：Windows 版本、MAA 版本、问题现象、复现步骤（可在 `maa-monitor-state\logs` 找日志）。
+- 注意：不要上传 `mail-config.json`、`maa-monitor-config.json` 或含个人邮箱/账号信息的截图。
 
 ## License
 
