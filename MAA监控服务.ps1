@@ -1,0 +1,525 @@
+﻿param(
+  [string]$ConfigFile = ''
+)
+$ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'MAA监控配置.ps1')
+$ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
+$cfg = Get-MonitorConfig -ConfigFile $ConfigFile
+. (Join-Path $PSScriptRoot 'maa-network-schedule.ps1')
+$Workspace = $cfg.Workspace
+$StateDir = $cfg.StateDir
+$LogDir = Join-Path $StateDir 'logs'
+foreach ($d in @($StateDir, $LogDir)) {
+  if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+$SvcLog = Join-Path $StateDir 'service.log'
+$EventsFile = Join-Path $StateDir 'events.jsonl'
+$HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
+$LockFile = Join-Path $StateDir 'service.lock'
+$StopFlag = Join-Path $StateDir 'stop.flag'
+$PauseFlag = Join-Path $StateDir 'paused.flag'
+$MaxLevelFlag = Join-Path $StateDir 'max-level.flag'
+
+function Write-SvcLog([string]$m) {
+  try { Add-Content -LiteralPath $SvcLog -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {}
+}
+
+function Add-Event {
+  param([string]$Type, [string]$Detail, [string]$Report = '', [string]$Action = '')
+  $o = [ordered]@{ time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); type = $Type; detail = $Detail; report = $Report; action = $Action }
+  $line = ($o | ConvertTo-Json -Compress)
+  try { Add-Content -LiteralPath $EventsFile -Value $line -Encoding UTF8 } catch {}
+  Write-SvcLog ('EVENT ' + $line)
+}
+
+function Get-ShareTail([string]$path, [int]$maxBytes = 300000) {
+  try {
+    $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    try {
+      $len = $fs.Length
+      $start = [Math]::Max(0, $len - $maxBytes)
+      [void]$fs.Seek($start, 'Begin')
+      $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+      $t = $sr.ReadToEnd(); $sr.Dispose()
+      return $t
+    } finally { $fs.Dispose() }
+  } catch { return '' }
+}
+
+function Get-ShareLen([string]$path) {
+  try {
+    $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    try { return [long]$fs.Length } finally { $fs.Dispose() }
+  } catch { return [long]-1 }
+}
+
+function Get-MaaGuiState {
+  $t = Get-ShareTail $cfg.GuiLog 300000
+  if (-not $t) { return 'unknown' }
+  $ms = [regex]::Matches($t, 'Idle: (true|false) to (true|false)')
+  if ($ms.Count -gt 0) {
+    $last = $ms[$ms.Count - 1]
+    if ($last.Groups[2].Value -eq 'true') { return 'idle' } else { return 'running' }
+  }
+  if ($t -match '正在运行中') { return 'running' }
+  return 'unknown'
+}
+
+function Get-NextMaintenance {
+  $parts = ([string]$cfg.MaintenanceRecoverTime).Split(':')
+  $now = Get-Date
+  $target = Get-Date -Year $now.Year -Month $now.Month -Day $now.Day -Hour ([int]$parts[0]) -Minute ([int]$parts[1]) -Second 0
+  if ($target -le $now.AddSeconds(5)) { $target = $target.AddDays(1) }
+  return $target.ToString('yyyy-MM-dd HH:mm:ss')
+}
+
+function Get-NewestReport([string]$Pattern, [datetime]$Since) {
+  try {
+    $files = @(Get-ChildItem -LiteralPath $Workspace -Filter $Pattern -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $Since.AddSeconds(-2) } | Sort-Object LastWriteTime)
+    if ($files.Count -gt 0) { return $files[$files.Count - 1].FullName }
+  } catch {}
+  return ''
+}
+
+$childDefs = [ordered]@{
+  'event'  = @{ Script = (Join-Path $PSScriptRoot 'MAA事件监控.ps1'); ReportPattern = 'report_maa_watch_*.txt'; EventType = 'maa-event'; AutoRecover = $true }
+  'stall'  = @{ Script = (Join-Path $PSScriptRoot 'MAA停滞监控.ps1'); ReportPattern = 'report_stall_watch_*.txt'; EventType = 'maa-stall'; AutoRecover = $true }
+  'inbox'  = @{ Script = (Join-Path $PSScriptRoot 'MAA邮件应答.ps1'); ReportPattern = ''; EventType = 'inbox-mail'; AutoRecover = $false }
+  'maint'  = @{ Script = (Join-Path $PSScriptRoot 'MAA维护后恢复监控.ps1'); ReportPattern = 'report_maint_recover_*.txt'; EventType = 'maint-recover'; AutoRecover = $false }
+  'deploy' = @{ Script = (Join-Path $PSScriptRoot 'MAA部署卡住监控.ps1'); ReportPattern = ''; EventType = 'deploy-exit'; AutoRecover = $false }
+  'net'    = @{ Script = (Join-Path $PSScriptRoot 'MAA网络状态监控.ps1'); ReportPattern = ''; EventType = 'net-exit'; AutoRecover = $false }
+}
+
+function Start-Monitor([string]$Name) {
+  $def = $childDefs[$Name]
+  $log = Join-Path $LogDir ($Name + '.log')
+  $err = Join-Path $LogDir ($Name + '.err.log')
+  $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $def.Script)
+  switch ($Name) {
+    'event'  { $psArgs += @('-ConfigFile', $ConfigFile, '-IgnoreWindowStart', $cfg.MaintenanceStart, '-IgnoreWindowEnd', $cfg.MaintenanceEnd, '-ReportDir', $Workspace) }
+    'stall'  { $psArgs += @('-ConfigFile', $ConfigFile, '-StallMinutes', [string]$cfg.MonitorStallMinutes, '-ReportDir', $Workspace) }
+    'maint'  { $psArgs += @('-ConfigFile', $ConfigFile, '-WatchAfter', (Get-NextMaintenance), '-ReportDir', $Workspace) }
+    'deploy' { $psArgs += @('-ConfigFile', $ConfigFile, '-ReportDir', $Workspace) }
+    'net'    { $psArgs += @('-ConfigFile', $ConfigFile) }
+  }
+  try {
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
+    Write-SvcLog ('started monitor ' + $Name + ' pid=' + $p.Id)
+    return [pscustomobject]@{ Name = $Name; Proc = $p; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = $null }
+  } catch {
+    Write-SvcLog ('failed to start ' + $Name + ': ' + $_.Exception.Message)
+    return [pscustomobject]@{ Name = $Name; Proc = $null; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = (Get-Date).AddSeconds(10) }
+  }
+}
+
+$script:recoverProc = $null
+$script:pendingRecovery = $null
+$wasNetCut = Test-NetworkCut -ConfigFile $ConfigFile
+
+function Test-InMaintenance {
+  try {
+    $now = Get-Date
+    $tod = $now.TimeOfDay
+    $ms = [TimeSpan]::ParseExact([string]$cfg.MaintenanceStart, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture)
+    $me = [TimeSpan]::ParseExact([string]$cfg.MaintenanceEnd, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture)
+    if ($ms -le $me) { return ($tod -ge $ms -and $tod -lt $me) }
+    return ($tod -ge $ms -or $tod -lt $me)
+  } catch { return $false }
+}
+
+function Test-AutoStartRunning {
+  try {
+    $lf = Join-Path $StateDir 'autostart.lock'
+    if (-not (Test-Path -LiteralPath $lf)) { return $false }
+    $apid = [int]((Get-Content -LiteralPath $lf -Raw -ErrorAction SilentlyContinue).Trim())
+    if ($apid -le 0) { return $false }
+    return [bool](Get-Process -Id $apid -ErrorAction SilentlyContinue)
+  } catch { return $false }
+}
+
+function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0) {
+  if (Test-Path -LiteralPath $MaxLevelFlag) {
+    Add-Event $Type 'suppressed by max-level.flag' $Report 'max-level-standby'
+    return
+  }
+  if (Test-Path -LiteralPath $PauseFlag) {
+    Add-Event $Type 'suppressed by paused.flag' $Report 'paused'
+    return
+  }
+  if (Test-AutoStartRunning) {
+    Add-Event $Type 'suppressed by autostart' $Report 'autostart'
+    return
+  }
+  if (Test-InMaintenance) {
+    Add-Event $Type 'suppressed by maintenance window' $Report 'maintenance'
+    return
+  }
+  if (Test-NetworkCut -ConfigFile $ConfigFile) {
+    Add-Event $Type 'suppressed by network cut window' $Report 'network-cut'
+    return
+  }
+  $running = $false
+  if ($script:recoverProc) { try { $running = -not $script:recoverProc.HasExited } catch { $running = $false } }
+  if ($running) {
+    $script:pendingRecovery = @{ type = $Type; report = $Report; force = $Force }
+    Add-Event $Type 'queued while recovery running' $Report 'queued'
+    return
+  }
+  $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'MAA自动接管.ps1'), '-Trigger', $Type, '-ConfigFile', $ConfigFile)
+  if ($Report) { $psArgs += @('-ReportFile', $Report) }
+  if ($Force -gt 0) { $psArgs += @('-ForceLevel', [string]$Force) }
+  $outLog = Join-Path $LogDir ('recover-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
+  $errLog = Join-Path $LogDir 'recover.err.log'
+  try {
+    $script:recoverProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    Add-Event 'auto-recover-start' ('trigger=' + $Type + ' forceLevel=' + $Force + ' report=' + $Report) $Report 'started'
+  } catch {
+    Add-Event 'auto-recover-start' ('failed: ' + $_.Exception.Message) $Report 'error'
+  }
+}
+
+function Handle-ChildExit([pscustomobject]$Child, [string]$Name) {
+  $def = $Child.Def
+  $exitCode = -999
+  try { $exitCode = $Child.Proc.ExitCode } catch {}
+  $report = ''
+  if ($def.ReportPattern) { $report = Get-NewestReport $def.ReportPattern $Child.StartTime }
+  $triggered = $false
+  $detail = ''
+  if ($Name -eq 'inbox') {
+    $txt = ''
+    try { $txt = Get-Content -LiteralPath $Child.Log -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
+    if ($txt -match '=== MAIL TRIGGER') {
+      $triggered = $true
+      $detail = (($txt -split "`r?`n") | Where-Object { $_ -match 'NEW MAIL|from=|subject=|date=' } | Select-Object -Last 6) -join ' | '
+    }
+  } elseif ($report) {
+    $triggered = $true
+  }
+  if ($triggered) {
+    if ($detail) { Add-Event $def.EventType ($Name + ' exit=' + $exitCode + ' ' + $detail) $report '' }
+    else { Add-Event $def.EventType ($Name + ' exit=' + $exitCode + ' triggered') $report '' }
+    if ($def.AutoRecover) { Request-Recovery $def.EventType $report 0 }
+  } else {
+    Add-Event ($Name + '-exit') ('exit code ' + $exitCode + ' without report') '' 'restart'
+  }
+}
+
+# ---- single instance lock ----
+if (Test-Path -LiteralPath $LockFile) {
+  $oldPid = 0
+  try { $oldPid = [int](((Get-Content -LiteralPath $LockFile -Raw -ErrorAction SilentlyContinue).Trim() -split '\s+')[0]) } catch {}
+  if ($oldPid -gt 0) {
+    $p = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+    if ($p) {
+      $ci = $null
+      try { $ci = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $oldPid) -ErrorAction SilentlyContinue } catch {}
+      if ($ci -and $ci.CommandLine -match 'MAA监控服务') {
+        Write-SvcLog ('service already running pid=' + $oldPid + '; new instance exits')
+        exit 0
+      }
+    }
+  }
+  Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $StopFlag) { Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue }
+[System.IO.File]::WriteAllText($LockFile, [string]$PID, [System.Text.Encoding]::UTF8)
+Write-SvcLog ('service started pid=' + $PID)
+Add-Event 'service-start' ('pid=' + $PID) '' ''
+
+# 启动时条件：处于断网时段 且 机器实际无网络 -> 关闭 MAA/MuMu 并睡眠，到联网时段自动唤醒并启动
+try {
+  $planScript = Join-Path $PSScriptRoot 'MAA网络计划.ps1'
+  if (Test-Path -LiteralPath $planScript) {
+    $sp = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$planScript,'-Mode','StartupSleep','-ConfigFile',$ConfigFile) -WindowStyle Hidden -PassThru
+    [void]$sp.WaitForExit(900000)
+    Write-SvcLog ('startup offline-sleep check finished exit=' + $sp.ExitCode)
+  }
+} catch { Write-SvcLog ('startup offline-sleep check error: ' + $_.Exception.Message) }
+
+$initMaxStandby = Test-Path -LiteralPath $MaxLevelFlag
+if ($initMaxStandby -and -not (Test-Path -LiteralPath $PauseFlag)) {
+  try { [System.IO.File]::WriteAllText($PauseFlag, ('max-level ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' (startup)'), [System.Text.Encoding]::UTF8) } catch {}
+}
+$children = @{}
+foreach ($n in @($childDefs.Keys)) {
+  if ($initMaxStandby -and $n -ne 'inbox') { $children[$n] = $null }
+  else { $children[$n] = Start-Monitor $n }
+}
+$script:maxStandby = $initMaxStandby
+
+$idleSince = $null
+$missingSince = $null
+$hungSince = $null
+$stallSince = Get-Date
+$lastAsstLen = Get-ShareLen $cfg.AsstLog
+$lastMaaState = 'unknown'
+$lastMaaAlive = $false
+$lastCheck = [datetime]::MinValue
+$lastHb = [datetime]::MinValue
+$lastCleanup = [datetime]::MinValue
+
+function Write-Heartbeat {
+  $map = [ordered]@{}
+  foreach ($n in @($childDefs.Keys)) {
+    $c = $children[$n]
+    $alive = $false; $pn = 0
+    if ($c -and $c.Proc) { try { $alive = -not $c.Proc.HasExited; $pn = $c.Proc.Id } catch {} }
+    $map[$n] = [ordered]@{ pid = $pn; alive = $alive }
+  }
+  $recAlive = $false
+  if ($script:recoverProc) { try { $recAlive = -not $script:recoverProc.HasExited } catch {} }
+  $hb = [ordered]@{
+    time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    pid = $PID
+    paused = (Test-Path -LiteralPath $PauseFlag)
+    recoveryRunning = $recAlive
+    children = $map
+    maaState = $lastMaaState
+    maaAlive = $lastMaaAlive
+    networkMode = (Get-NetworkConfig -ConfigFile $ConfigFile).Mode
+    networkCut = (Test-NetworkCut -ConfigFile $ConfigFile)
+    autostartRunning = (Test-AutoStartRunning)
+    maxLevelStandby = $script:maxStandby
+  }
+  try { [System.IO.File]::WriteAllText($HeartbeatFile, ($hb | ConvertTo-Json -Depth 5), [System.Text.Encoding]::UTF8) } catch {}
+}
+
+while ($true) {
+  if (Test-Path -LiteralPath $StopFlag) { Write-SvcLog 'stop.flag detected'; break }
+
+  $maxNow = Test-Path -LiteralPath $MaxLevelFlag
+  if ($maxNow -and -not $script:maxStandby) {
+    $script:maxStandby = $true
+    if (-not (Test-Path -LiteralPath $PauseFlag)) {
+      try { [System.IO.File]::WriteAllText($PauseFlag, ('max-level ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), [System.Text.Encoding]::UTF8) } catch {}
+    }
+    Add-Event 'max-level-standby' 'max-level stop detected; auto recovery and non-inbox monitors stopped; inbox remains' '' 'standby'
+    if ($script:recoverProc) {
+      try { if (-not $script:recoverProc.HasExited) { Stop-Process -Id $script:recoverProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+      $script:recoverProc = $null
+    }
+    $script:pendingRecovery = $null
+    foreach ($n in @($childDefs.Keys)) {
+      if ($n -eq 'inbox') { continue }
+      $mc = $children[$n]
+      if ($mc -and $mc.Proc) {
+        try { if (-not $mc.Proc.HasExited) { Stop-Process -Id $mc.Proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+      }
+      $children[$n] = $null
+    }
+    $idleSince = $null; $missingSince = $null; $hungSince = $null; $stallSince = Get-Date
+    $lastAsstLen = Get-ShareLen $cfg.AsstLog
+    Write-SvcLog 'entered max-level standby; only inbox monitor remains'
+  } elseif (-not $maxNow -and $script:maxStandby) {
+    $script:maxStandby = $false
+    if (Test-Path -LiteralPath $PauseFlag) {
+      $pc = ''
+      try { $pc = [System.IO.File]::ReadAllText($PauseFlag) } catch {}
+      if ($pc -match 'max-level') { Remove-Item -LiteralPath $PauseFlag -Force -ErrorAction SilentlyContinue }
+    }
+    Add-Event 'max-level-resume' 'max-level.flag removed; monitors resuming' '' 'resume'
+    $stallSince = Get-Date
+    $lastAsstLen = Get-ShareLen $cfg.AsstLog
+    Write-SvcLog 'left max-level standby; resuming monitors'
+  }
+
+  foreach ($n in @($childDefs.Keys)) {
+    if ($script:maxStandby -and $n -ne 'inbox') {
+      $c0 = $children[$n]
+      if ($c0 -and $c0.Proc) {
+        try { if (-not $c0.Proc.HasExited) { Stop-Process -Id $c0.Proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+      }
+      $children[$n] = $null
+      continue
+    }
+    $c = $children[$n]
+    if ($null -eq $c) { $children[$n] = Start-Monitor $n; continue }
+    if ($c.RetryAt) {
+      if ((Get-Date) -ge $c.RetryAt) { $children[$n] = Start-Monitor $n }
+      continue
+    }
+    $ex = $false
+    try { $ex = $c.Proc.HasExited } catch { $ex = $true }
+    if ($ex) {
+      Handle-ChildExit $c $n
+      if ($n -ne 'inbox' -and ((Test-Path -LiteralPath $MaxLevelFlag) -or $script:maxStandby)) {
+        $children[$n] = $null
+      } else {
+        $children[$n] = Start-Monitor $n
+      }
+    }
+  }
+
+  # recovery process status
+  if ($script:recoverProc) {
+    $rex = $false
+    try { $rex = $script:recoverProc.HasExited } catch { $rex = $true }
+    if ($rex) {
+      $code = -1
+      try { $code = $script:recoverProc.ExitCode } catch {}
+      $lastOk = $false
+      $lastErr = ''
+      try {
+        $lf = Join-Path $StateDir 'last-recover.json'
+        if (Test-Path -LiteralPath $lf) {
+          $lo = Get-Content -LiteralPath $lf -Raw -Encoding UTF8 | ConvertFrom-Json
+          $lastOk = [bool]$lo.success
+          $lastErr = [string]$lo.error
+        }
+      } catch {}
+      Add-Event 'auto-recover-end' ('exit=' + $code + ' success=' + $lastOk + ' error=' + $lastErr) '' 'done'
+      $script:recoverProc = $null
+      $idleSince = $null; $missingSince = $null; $hungSince = $null
+      $stallSince = Get-Date
+      $lastAsstLen = Get-ShareLen $cfg.AsstLog
+      if ($script:pendingRecovery) {
+        if ($lastOk) { $script:pendingRecovery = $null }
+        else {
+          $pr = $script:pendingRecovery
+          $script:pendingRecovery = $null
+          Start-Sleep -Seconds 3
+          Request-Recovery $pr.type $pr.report $pr.force
+        }
+      }
+    }
+  }
+
+  if (((Get-Date) - $lastCheck).TotalSeconds -ge [double]$cfg.CheckIntervalSeconds) {
+    $lastCheck = Get-Date
+    $now = Get-Date
+    $tod = $now.TimeOfDay
+    $ms = [TimeSpan]::ParseExact([string]$cfg.MaintenanceStart, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture)
+    $me = [TimeSpan]::ParseExact([string]$cfg.MaintenanceEnd, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture)
+    $isMaint = $false
+    if ($ms -le $me) { if ($tod -ge $ms -and $tod -lt $me) { $isMaint = $true } }
+    else { if ($tod -ge $ms -or $tod -lt $me) { $isMaint = $true } }
+    $paused = Test-Path -LiteralPath $PauseFlag
+    $inNetCut = Test-NetworkCut -ConfigFile $ConfigFile
+    $autoRunning = Test-AutoStartRunning
+
+    $maaList = @(Get-Process -Name $cfg.MaaProcessName -ErrorAction SilentlyContinue)
+    $maaAlive = ($maaList.Count -gt 0)
+    $maaResponding = $true
+    if ($maaAlive) {
+      try { $maaResponding = [bool]($maaList | Select-Object -First 1).Responding } catch { $maaResponding = $true }
+    }
+    $lastMaaAlive = $maaAlive
+    $guiState = Get-MaaGuiState
+    $lastMaaState = $guiState
+
+    # max-level standby: if MAA is manually running again, leave standby and resume monitoring
+    if ($script:maxStandby -and $maxNow -and $maaAlive -and $guiState -eq 'running') {
+      Remove-Item -LiteralPath $MaxLevelFlag -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $PauseFlag) {
+        $pc0 = ''
+        try { $pc0 = [System.IO.File]::ReadAllText($PauseFlag) } catch {}
+        if ($pc0 -match 'max-level') { Remove-Item -LiteralPath $PauseFlag -Force -ErrorAction SilentlyContinue }
+      }
+      $script:maxStandby = $false
+      $maxNow = $false
+      $paused = Test-Path -LiteralPath $PauseFlag
+      $idleSince = $null; $missingSince = $null; $hungSince = $null; $stallSince = $now
+      $lastAsstLen = Get-ShareLen $cfg.AsstLog
+      Add-Event 'max-level-manual-resume' 'MAA running again; left max-level standby and monitors resuming' '' 'resume'
+      Write-SvcLog 'manual MAA run detected; left max-level standby'
+    }
+
+    if ($paused -or $inNetCut -or $autoRunning -or $script:maxStandby) {
+      $idleSince = $null; $missingSince = $null; $hungSince = $null; $stallSince = $now
+    } else {
+      # missing MAA
+      if (-not $maaAlive) {
+        if (-not $missingSince) { $missingSince = $now }
+        if (($now - $missingSince).TotalSeconds -ge [double]$cfg.MissingMaaSeconds -and -not $isMaint) {
+          Request-Recovery 'maa-missing' '' 1
+          $missingSince = $now
+        }
+      } else { $missingSince = $null }
+
+      # hung MAA
+      if ($maaAlive -and -not $maaResponding) {
+        if (-not $hungSince) { $hungSince = $now }
+        if (($now - $hungSince).TotalSeconds -ge [double]$cfg.MaaHungSeconds -and -not $isMaint) {
+          Request-Recovery 'maa-hung' '' 3
+          $hungSince = $now
+        }
+      } else { $hungSince = $null }
+
+      # idle MAA
+      if ($maaAlive -and $guiState -eq 'idle' -and -not $isMaint) {
+        if (-not $idleSince) { $idleSince = $now }
+        if (($now - $idleSince).TotalSeconds -ge [double]$cfg.IdleAutoRecoverSeconds) {
+          Request-Recovery 'maa-idle' '' 0
+          $idleSince = $now
+        }
+      } else { $idleSince = $null }
+
+      # asst.log stalled while running
+      $asstLen = Get-ShareLen $cfg.AsstLog
+      if ($maaAlive -and $guiState -eq 'running' -and -not $isMaint) {
+        if ($asstLen -ne $lastAsstLen) { $lastAsstLen = $asstLen; $stallSince = $now }
+        elseif (-not $stallSince) { $stallSince = $now }
+        if (($now - $stallSince).TotalMinutes -ge [double]$cfg.StallAsstMinutes) {
+          Request-Recovery 'maa-stall-short' '' 2
+          $stallSince = $now
+        }
+      } else {
+        $lastAsstLen = $asstLen
+        $stallSince = $now
+      }
+    }
+
+
+    # 断网时段开始：询问是否睡眠电脑（到联网时段自动唤醒）
+    if ($inNetCut -and -not $wasNetCut -and -not $paused) {
+      try {
+        $netCfgNow = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $sleepAsk = $true
+        if ($netCfgNow.PSObject.Properties.Name -contains 'NetworkSleepAsk' -and $null -ne $netCfgNow.NetworkSleepAsk) { $sleepAsk = [bool]$netCfgNow.NetworkSleepAsk }
+        if ($sleepAsk) {
+          $cutWin = Get-NetworkCutWindow -ConfigFile $ConfigFile -Now $now
+          if ($cutWin) {
+            $promptFile = Join-Path $StateDir 'net-cut-prompted.txt'
+            $key = $cutWin.Start.ToString('yyyy-MM-dd HH:mm')
+            $prevKey = ''
+            if (Test-Path -LiteralPath $promptFile) { try { $prevKey = (Get-Content -LiteralPath $promptFile -Raw -Encoding UTF8).Trim() } catch {} }
+            if ($prevKey -ne $key) {
+              $planScript = Join-Path $PSScriptRoot 'MAA网络计划.ps1'
+              $pp = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$planScript,'-Mode','CutStart') -WindowStyle Hidden -PassThru
+              [System.IO.File]::WriteAllText($promptFile, $key, [System.Text.Encoding]::UTF8)
+              Add-Event 'net-sleep-prompt' ('cut window ' + $key + ' prompt pid=' + $pp.Id) '' 'prompt'
+            }
+          }
+        }
+      } catch { Write-SvcLog ('net sleep prompt error: ' + $_.Exception.Message) }
+    }
+    if (-not $inNetCut -and $wasNetCut) {
+      try { Remove-Item -LiteralPath (Join-Path $StateDir 'net-cut-prompted.txt') -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    $wasNetCut = $inNetCut
+
+    if (((Get-Date) - $lastCleanup).TotalMinutes -ge 60) {
+      $lastCleanup = Get-Date
+      try { Invoke-MonitorCleanup -ConfigFile $ConfigFile } catch { Write-SvcLog ('cleanup error: ' + $_.Exception.Message) }
+    }
+  }
+
+  if (((Get-Date) - $lastHb).TotalSeconds -ge 5) { $lastHb = Get-Date; Write-Heartbeat }
+  Start-Sleep -Milliseconds 1000
+}
+
+Write-SvcLog 'stopping monitor children'
+foreach ($n in @($childDefs.Keys)) {
+  $c = $children[$n]
+  if ($c -and $c.Proc) {
+    try { if (-not $c.Proc.HasExited) { Stop-Process -Id $c.Proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+  }
+}
+if ($script:recoverProc) {
+  try { if (-not $script:recoverProc.HasExited) { Stop-Process -Id $script:recoverProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+}
+Add-Event 'service-stop' ('pid=' + $PID) '' ''
+Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+exit 0

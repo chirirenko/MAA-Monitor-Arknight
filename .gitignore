@@ -1,0 +1,19 @@
+# 本地配置与私密数据，不要上传
+maa-monitor-config.json
+mail-config.json
+maa-monitor-state/
+*.log
+*.bak
+report_*.txt
+deploy_body_*.txt
+deploy_subject_*.txt
+maxlevel_*.txt
+maxlevel_*.json
+last_event_report.txt
+screenshots/
+*.zip
+*.lnk
+
+# 系统文件
+Thumbs.db
+desktop.ini
