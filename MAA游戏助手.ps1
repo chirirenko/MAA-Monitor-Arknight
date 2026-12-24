@@ -1007,12 +1007,12 @@ function Get-MaaLevelFromTokens {
   $lvl = $null
   for ($d = 1; $d -le 4; $d++) {
     $j = $idx - $d
-    if ($j -ge 0 -and $norm[$j] -match '^\d{1,3}$') { $lvl = [int]$norm[$j]; break }
+    if ($j -ge 0 -and $norm[$j] -match '^(\d{1,3})[^\d/]*$') { $lvl = [int]$Matches[1]; break }
   }
   if ($null -eq $lvl) {
     for ($d = 1; $d -le 3; $d++) {
       $j = $idx + $d
-      if ($j -lt $norm.Count -and $norm[$j] -match '^\d{1,3}$') { $lvl = [int]$norm[$j]; break }
+      if ($j -lt $norm.Count -and $norm[$j] -match '^(\d{1,3})[^\d/]*$') { $lvl = [int]$Matches[1]; break }
     }
   }
   if ($null -eq $lvl) { return $null }
@@ -1032,7 +1032,7 @@ function Get-MaaRoguelikeLevelInfo {
       $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
       try {
         $len = $fs.Length
-        [void]$fs.Seek([Math]::Max(0, $len - 4000000), 'Begin')
+        [void]$fs.Seek([Math]::Max(0, $len - 67108864), 'Begin')
         $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
         $text = $sr.ReadToEnd(); $sr.Dispose()
       } finally { $fs.Dispose() }
@@ -1080,10 +1080,11 @@ function Get-MaaRoguelikeLevelInfo {
           $lvl = $null; $best = 1e9
           foreach ($l in $lines) {
             $n = ([string]$l.Text).Replace(' ', '').Replace('　', '')
-            if ($n -match '^\d{1,3}$') {
+            if ($n -match '^(\d{1,3})[^\d/]*$') {
+              $lv = [int]$Matches[1]
               $dy = [Math]::Abs([int]$l.CY - [int]$nameLine.CY)
               $dx = [Math]::Abs([int]$l.CX - [int]$nameLine.CX)
-              if ($dy -le 90) { $d = $dy + $dx / 8.0; if ($d -lt $best) { $best = $d; $lvl = [int]$n } }
+              if ($dy -le 90) { $d = $dy + $dx / 8.0; if ($d -lt $best) { $best = $d; $lvl = $lv } }
             }
           }
           if ($null -eq $lvl) { continue }
