@@ -343,6 +343,52 @@ function Send-MailReply([string]$subject, [string]$body, [string[]]$attach = @()
   return [string]$o
 }
 
+function Get-ShutdownCommandSpec {
+  $windowsDir = [string]$env:SystemRoot
+  if (-not $windowsDir) { $windowsDir = [string]$env:windir }
+  return [pscustomobject]@{
+    FilePath = (Join-Path $windowsDir 'System32\shutdown.exe')
+    ArgumentList = '/s /t 20 /f'
+    DelaySeconds = 20
+  }
+}
+
+function Invoke-ShutdownCommand {
+  [CmdletBinding()]
+  param([Parameter(Mandatory = $true)][object]$Command)
+  try {
+    $proc = Start-Process -FilePath ([string]$Command.FilePath) -ArgumentList ([string]$Command.ArgumentList) -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+    if ($null -eq $proc) {
+      return [pscustomobject]@{ Ok = $false; ExitCode = $null; Message = '无法启动系统关机程序，未安排关机。' }
+    }
+    if ($null -eq $proc.ExitCode) {
+      return [pscustomobject]@{ Ok = $false; ExitCode = $null; Message = '系统关机程序未返回退出代码，无法确认关机请求是否被接受。' }
+    }
+    $code = [int]$proc.ExitCode
+    if ($code -eq 0) {
+      return [pscustomobject]@{ Ok = $true; ExitCode = $code; Message = ('Windows 已接受关机请求，电脑将在约 ' + [int]$Command.DelaySeconds + ' 秒后关闭。') }
+    }
+    return [pscustomobject]@{ Ok = $false; ExitCode = $code; Message = ('系统关机程序返回错误代码 ' + $code + '，未安排关机。') }
+  } catch {
+    return [pscustomobject]@{ Ok = $false; ExitCode = $null; Message = ('无法调用系统关机程序：' + $_.Exception.Message) }
+  }
+}
+
+function Set-ShutdownReplyOutcome {
+  param([object]$Reply, [object]$Outcome)
+  $notice = [string]$Reply['actionNotice']
+  if ($notice) {
+    if ($Outcome.Ok) {
+      $shown = [string]$Outcome.Message
+    } else {
+      $shown = '关机失败：' + [string]$Outcome.Message + '电脑不会被关闭；请检查当前 Windows 账户是否有权关机，并查看服务日志。'
+    }
+    $Reply['body'] = ([string]$Reply['body']).Replace($notice, $shown)
+  }
+  $Reply['postAction'] = ''
+  return $Reply
+}
+
 function Build-Reply([string]$text, [string]$origSubject) {
   $req = '状态报告'
   $extra = ''
@@ -461,7 +507,7 @@ function Build-Reply([string]$text, [string]$origSubject) {
   $report = Get-StatusReport
   $body = "这是 MAA 监控服务的自动回复。`r`n请求：$req`r`n`r`n$extra`r`n`r`n$report`r`n`r`n—— $selfAddr 自动应答"
   $subj = 'Re: ' + $origSubject + ' 【MAA自动回复】'
-  return @{ subject = $subj; body = $body; attach = $attach; postAction = $postAction }
+  return @{ subject = $subj; body = $body; attach = $attach; postAction = $postAction; actionNotice = $extra }
 }
 
 function Handle-OneMail($st, [long]$u) {
@@ -478,6 +524,13 @@ function Handle-OneMail($st, [long]$u) {
   try { $full = Fetch-Full $st $u; $body = Get-BodyText $full } catch { Log ('body read failed: ' + $_.Exception.Message) }
   $fresh = Get-FreshText $body
   $res = Build-Reply ($h.subject + "`n" + $fresh) $h.subject
+  if ($res.postAction -eq 'shutdown') {
+    # 先让 Windows 真正接受关机请求，再把实际结果写入回复邮件。
+    $shutdownOutcome = Invoke-ShutdownCommand -Command (Get-ShutdownCommandSpec)
+    if ($shutdownOutcome.Ok) { Log ('shutdown scheduled: ' + [string]$shutdownOutcome.Message) }
+    else { Log ('shutdown failed: ' + [string]$shutdownOutcome.Message) }
+    $res = Set-ShutdownReplyOutcome -Reply $res -Outcome $shutdownOutcome
+  }
   $attach = @()
   if ($res.attach -and $res.attach.Count -gt 0) { $attach = $res.attach }
   try {
@@ -491,9 +544,6 @@ function Handle-OneMail($st, [long]$u) {
       $center = Join-Path $PSScriptRoot 'MAA监控中心.ps1'
       Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$center,'stop','-ConfigFile',$ConfigFile) -WindowStyle Hidden | Out-Null
       Log 'stop-service scheduled'
-    } elseif ($res.postAction -eq 'shutdown') {
-      Start-Process -FilePath 'shutdown.exe' -ArgumentList @('/s','/t','20','/f','/c','MAA monitor email command') -WindowStyle Hidden | Out-Null
-      Log 'shutdown scheduled in 20s'
     }
   } catch { Log ('post action failed: ' + $_.Exception.Message) }
 }
