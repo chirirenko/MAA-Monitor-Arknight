@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Continue'
 $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
 . (Join-Path $PSScriptRoot 'maa-network-schedule.ps1')
+. (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
 $StateDir = $cfg.StateDir
 $Cli = Join-Path $PSScriptRoot 'MAA监控中心.ps1'
 $PSExe = Join-Path $PSHOME 'powershell.exe'
@@ -74,6 +75,12 @@ function Get-LiveStatusText {
     [void]$lines.Add('MAA: 运行中 pid=' + $m.Id + ' 响应=' + $resp)
     [void]$lines.Add('     窗口: ' + $m.MainWindowTitle)
   } else { [void]$lines.Add('MAA: 未运行') }
+  try {
+    $wake = Get-MaaStartUpTaskState -Cfg $cfg
+    $wakeLine = '开始唤醒任务: ' + $wake.Text
+    if ($wake.Profile) { $wakeLine += '（配置档案=' + $wake.Profile + '）' }
+    [void]$lines.Add($wakeLine)
+  } catch { [void]$lines.Add('开始唤醒任务: 检测异常') }
   $lr = Join-Path $StateDir 'last-recover.json'
   if (Test-Path -LiteralPath $lr) {
     try {

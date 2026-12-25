@@ -10,6 +10,7 @@ $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 if (-not (Test-Path -LiteralPath $ConfigFile)) { Write-Output ('config not found: ' + $ConfigFile); exit 1 }
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
 . (Join-Path $PSScriptRoot 'maa-network-schedule.ps1')
+. (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
 $Workspace = $cfg.Workspace
 $StateDir = $cfg.StateDir
 $LockFile = Join-Path $StateDir 'service.lock'
@@ -106,6 +107,10 @@ function Get-StatusData {
     $maa = [pscustomobject]@{ pid = $m.Id; responding = $res; title = $m.MainWindowTitle; startTime = $st }
   }
   $guiState = Get-MaaGuiState
+  $startupTask = $null
+  try { $startupTask = Get-MaaStartUpTaskState -Cfg $cfg } catch {
+    $startupTask = [pscustomobject]@{ Ok = $false; State = 'error'; Enabled = $null; Text = ('检测异常：' + $_.Exception.Message); ConfigPath = ''; Profile = ''; TaskCount = 0; EnabledCount = 0 }
+  }
   $lastRecover = $null
   $lr = Join-Path $StateDir 'last-recover.json'
   if (Test-Path -LiteralPath $lr) { try { $lastRecover = Get-Content -LiteralPath $lr -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
@@ -119,6 +124,7 @@ function Get-StatusData {
     children = $childList
     maa = $maa
     maaState = $guiState
+    startupTask = $startupTask
     lastRecover = $lastRecover
   }
 }
@@ -143,6 +149,7 @@ function Show-Status {
   }
   if ($s.maa) { [void]$lines.Add('MAA: pid=' + $s.maa.pid + ' 响应=' + $s.maa.responding + ' GUI状态=' + $s.maaState + ' 窗口=' + $s.maa.title) }
   else { [void]$lines.Add('MAA: 未运行') }
+  if ($s.startupTask) { [void]$lines.Add('开始唤醒任务: ' + $s.startupTask.Text + $(if ($s.startupTask.Profile) { '（配置档案=' + $s.startupTask.Profile + '）' } else { '' })) }
   [void]$lines.Add('最近事件:')
   foreach ($e in (Get-Events 6)) { [void]$lines.Add('  [' + $e.time + '] ' + $e.type + ' | ' + $e.detail + $(if ($e.report) { ' | ' + $e.report } else { '' })) }
   if ($s.lastRecover) {
@@ -292,6 +299,14 @@ switch ($Command.ToLower()) {
     Write-Output '已恢复自动接管。'
   }
   'recover' { Do-Recover }
+  'wake-status' {
+    $ws = Get-MaaStartUpTaskState -Cfg $cfg
+    if ($Json) { $ws | ConvertTo-Json -Depth 4 }
+    else {
+      Write-Output ('MAA“开始唤醒”任务：' + $ws.Text + $(if ($ws.Profile) { '（配置档案：' + $ws.Profile + '）' } else { '' }))
+      if ($ws.TaskCount -gt 1) { Write-Output ('检测到 ' + $ws.TaskCount + ' 个“开始唤醒”任务，其中已启用 ' + $ws.EnabledCount + ' 个。') }
+    }
+  }
   'roguelike-level' {
     . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
     $script:GameConfigStateDir = [string]$StateDir
@@ -347,6 +362,7 @@ switch ($Command.ToLower()) {
 MAA 监控中心
 用法: powershell -ExecutionPolicy Bypass -File MAA监控中心.ps1 <命令> [参数]
   status         查看服务/监控/MAA 状态
+  wake-status    只读查询 MAA“开始唤醒”任务是否已启用
   start          启动常驻监控服务（脱离会话）
   stop           停止服务与全部监控子进程
   pause          暂停自动接管（监控继续跑）

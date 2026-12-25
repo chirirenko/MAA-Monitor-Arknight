@@ -306,6 +306,7 @@ function Get-StatusReport {
   } catch {}
   [void]$lines.Add('')
   [void]$lines.Add('指令：邮件标题或正文写“状态”查看进度；“截图”看画面；“暂停”/“恢复”控制自动接管；“接管”立即接管一次；“停止服务”停止监控服务；“关机”关闭电脑。')
+  [void]$lines.Add('远程开关“开始唤醒”：邮件写“开启唤醒”或“关闭唤醒”；写“唤醒状态”可单独查询，“状态”报告也会显示。若 MAA 正在运行，修改时会先关闭 MAA，校验配置后自动重启（会中断当前任务）；状态已一致则不做任何操作。')
   [void]$lines.Add('改肉鸽配置：邮件写“改配置 主题=萨米 分队=远程战术分队 策略=刷等级 职业组=稳扎稳打 干员=维什戴尔”，可只写其中几项。')
   [void]$lines.Add('主题：傀影/水月/萨米/萨卡兹/界园/黑流树海（或古堡笔记/生态谱系/科考记录/假说辑录/游园纪念/源流堆栈）；策略：刷等级/刷深入调查/刷源石锭/刷开局/刷常乐节点/月度小队/刷坍缩范式/黑流树海刷开局；职业组：先手必胜/稳扎稳打/取长补短/灵活部署/坚不可摧/随心所欲。')
   return ($lines -join "`r`n")
@@ -347,7 +348,32 @@ function Build-Reply([string]$text, [string]$origSubject) {
   $extra = ''
   $attach = @()
   $postAction = ''
-  if ($text -match '改配置|修改配置|切换肉鸽|设置肉鸽|设置配置|肉鸽配置') {
+  $wakeQueryPattern = '(?:查询|查看|检查)?\s*(?:开始)?唤醒(?:任务|功能)?(?:的)?(?:状态|情况|是否(?:被)?(?:开启|启用|打开)|有没有(?:被)?(?:开启|启用|打开))|wake(?:\s*up)?\s*(?:status|state)|startup\s*(?:status|state)'
+  $wakeEnablePattern = '(?:开启|启用|打开)(?:MAA)?(?:的)?(?:开始)?唤醒|(?:开始)?唤醒(?:任务|功能)?(?:的)?(?:设为|设置为?|改为|改成|保持)?(?:开启|启用|打开)|wake(?:\s*up)?\s*(?:on|enable|enabled)|startup\s*(?:on|enable|enabled)'
+  $wakeDisablePattern = '(?:关闭|禁用|停用)(?:MAA)?(?:的)?(?:开始)?唤醒|(?:开始)?唤醒(?:任务|功能)?(?:的)?(?:设为|设置为?|改为|改成|保持)?(?:关闭|禁用|停用)|wake(?:\s*up)?\s*(?:off|disable|disabled)|startup\s*(?:off|disable|disabled)'
+  if ($text -match $wakeQueryPattern) {
+    $req = '查询 MAA“开始唤醒”任务状态'
+    $ws = Get-MaaStartUpTaskState -Cfg $cfg
+    $extra = 'MAA“开始唤醒”任务当前状态：' + $ws.Text
+    if ($ws.Profile) { $extra += '（当前配置档案：' + $ws.Profile + '）' }
+    if (-not $ws.Ok) { $extra += "`r`n请检查 MAA 的 gui.new.json 配置后重试。" }
+  } elseif ($text -match $wakeEnablePattern) {
+    $req = '开启 MAA“开始唤醒”任务'
+    $wr = Set-MaaStartUpTaskEnabled -Cfg $cfg -Enabled $true
+    if ($wr.Ok) {
+      $extra = [string]$wr.Message
+      if ($wr.Changed -and $wr.BackupPath) { $extra += "`r`n原配置备份：" + $wr.BackupPath }
+      if ($wr.Changed) { $extra += "`r`n" + '说明：仅修改“开始唤醒”的启用状态，不会清除暂停或满级待机标记，也不会主动点击 Link Start。' }
+    } else { $extra = '修改 MAA“开始唤醒”任务失败：' + $wr.Message }
+  } elseif ($text -match $wakeDisablePattern) {
+    $req = '关闭 MAA“开始唤醒”任务'
+    $wr = Set-MaaStartUpTaskEnabled -Cfg $cfg -Enabled $false
+    if ($wr.Ok) {
+      $extra = [string]$wr.Message
+      if ($wr.Changed -and $wr.BackupPath) { $extra += "`r`n原配置备份：" + $wr.BackupPath }
+      if ($wr.Changed) { $extra += "`r`n" + '说明：仅修改“开始唤醒”的启用状态，不会清除暂停或满级待机标记，也不会主动点击 Link Start。' }
+    } else { $extra = '修改 MAA“开始唤醒”任务失败：' + $wr.Message }
+  } elseif ($text -match '改配置|修改配置|切换肉鸽|设置肉鸽|设置配置|肉鸽配置') {
     $req = '修改肉鸽配置'
     $norm = $text -replace '[：＝]', '=' -replace '[，；]', ';' -replace '　', ' '
     $themeRaw = ''; $squadRaw = ''; $modeRaw = ''; $rolesRaw = ''; $operRaw = ''

@@ -622,6 +622,242 @@ function Get-ActiveRoguelikeTask {
   return $rl[$rl.Count - 1]
 }
 
+# ---------------- MAA“开始唤醒”任务状态与安全修改 ----------------
+function Test-MaaStartUpTask {
+  param($Task)
+  if ($null -eq $Task) { return $false }
+  if ([string]$Task.TaskType -eq 'StartUp') { return $true }
+  # 兼容旧版/测试数据中只带 JSON 类型判别字段的情况。
+  $typeProp = $Task.PSObject.Properties['$type']
+  return [bool]($typeProp -and ([string]$typeProp.Value -eq 'StartUpTask'))
+}
+
+function Get-MaaTaskEffectiveEnable {
+  param($MaaConfig, $Task)
+  $prop = $Task.PSObject.Properties['IsEnable']
+  if ($null -eq $prop -or $null -eq $prop.Value) {
+    # 与 MAA IsTaskEnable 一致：IsEnable 为 null 时受此全局开关影响。
+    $invert = $false
+    if ($MaaConfig.PSObject.Properties['Gui'] -and $MaaConfig.Gui) {
+      $invProp = $MaaConfig.Gui.PSObject.Properties['MainTasksInvertNullFunction']
+      if ($invProp) { $invert = [bool]$invProp.Value }
+    }
+    return (-not $invert)
+  }
+  return [bool]$prop.Value
+}
+
+function Get-MaaStartUpSnapshot {
+  param($MaaConfig, [string]$ConfigPath = '')
+  $snap = [pscustomobject]@{
+    Ok = $false; State = 'unavailable'; Enabled = $null; Text = '无法定位当前 MAA 任务队列';
+    ConfigPath = $ConfigPath; Profile = ''; TaskCount = 0; EnabledCount = 0
+  }
+  if (-not $MaaConfig) { $snap.Text = '无法读取 MAA 配置 gui.new.json'; return $snap }
+  try {
+    $profile = ([string]$MaaConfig.Current).Trim()
+    if (-not $profile) { $profile = 'Default' }
+    $conf = $null
+    if ($MaaConfig.PSObject.Properties['Configurations'] -and $MaaConfig.Configurations) {
+      $confProp = $MaaConfig.Configurations.PSObject.Properties[$profile]
+      if ($confProp) { $conf = $confProp.Value }
+      if (-not $conf) {
+        $confProp = $MaaConfig.Configurations.PSObject.Properties['Default']
+        if ($confProp) { $conf = $confProp.Value; $profile = 'Default' }
+      }
+    }
+    if (-not $conf) { return $snap }
+    $snap.Profile = $profile
+    $tasks = @($conf.TaskQueue | Where-Object { $null -ne $_ -and (Test-MaaStartUpTask $_) })
+    $snap.Ok = $true
+    $snap.TaskCount = $tasks.Count
+    if ($tasks.Count -eq 0) {
+      $snap.State = 'missing'; $snap.Text = '未找到“开始唤醒”任务'
+      return $snap
+    }
+    $enabledCount = 0
+    foreach ($t in $tasks) { if (Get-MaaTaskEffectiveEnable -MaaConfig $MaaConfig -Task $t) { $enabledCount++ } }
+    $snap.EnabledCount = $enabledCount
+    if ($enabledCount -eq $tasks.Count) {
+      $snap.State = 'enabled'; $snap.Enabled = $true
+      $snap.Text = '已启用'; if ($tasks.Count -gt 1) { $snap.Text = '已启用（' + $enabledCount + '/' + $tasks.Count + ' 个任务）' }
+    } elseif ($enabledCount -eq 0) {
+      $snap.State = 'disabled'; $snap.Enabled = $false
+      $snap.Text = '未启用'; if ($tasks.Count -gt 1) { $snap.Text = '未启用（0/' + $tasks.Count + ' 个任务）' }
+    } else {
+      $snap.State = 'partial'; $snap.Enabled = $null
+      $snap.Text = '部分启用（' + $enabledCount + '/' + $tasks.Count + ' 个任务）'
+    }
+  } catch {
+    $snap.Ok = $false; $snap.State = 'error'; $snap.Enabled = $null
+    $snap.Text = '检测“开始唤醒”任务异常：' + $_.Exception.Message
+  }
+  return $snap
+}
+
+function Get-MaaStartUpTaskState {
+  param($Cfg)
+  $path = ''
+  try { $path = Get-MaaGuiConfigPath $Cfg } catch {}
+  if (-not $path) {
+    return [pscustomobject]@{
+      Ok = $false; State = 'unreadable'; Enabled = $null; Text = '无法确定 MAA 配置路径';
+      ConfigPath = ''; Profile = ''; TaskCount = 0; EnabledCount = 0
+    }
+  }
+  $j = Read-MaaGuiConfig -Path $path
+  if (-not $j) {
+    return [pscustomobject]@{
+      Ok = $false; State = 'unreadable'; Enabled = $null; Text = '无法读取 MAA 配置 gui.new.json（文件不存在或不是有效 JSON）';
+      ConfigPath = $path; Profile = ''; TaskCount = 0; EnabledCount = 0
+    }
+  }
+  return (Get-MaaStartUpSnapshot -MaaConfig $j -ConfigPath $path)
+}
+
+function Get-MaaStartUpConfigReport {
+  param($Cfg)
+  $state = Get-MaaStartUpTaskState -Cfg $Cfg
+  $line = 'MAA“开始唤醒”任务：' + $state.Text
+  if ($state.Profile) { $line += '（当前配置档案：' + $state.Profile + '）' }
+  return @($line)
+}
+
+function Set-MaaStartUpTaskConfig {
+  param($Cfg, [bool]$Enabled)
+  $res = [pscustomobject]@{
+    Ok = $false; Changed = $false; Enabled = $Enabled; PreviousState = ''; NewState = '';
+    Message = ''; ConfigPath = ''; BackupPath = ''
+  }
+  $tmp = ''
+  try {
+    $before = Get-MaaStartUpTaskState -Cfg $Cfg
+    $path = [string]$before.ConfigPath
+    $res.ConfigPath = $path; $res.PreviousState = $before.State
+    if (-not $before.Ok) { $res.Message = '无法修改开始唤醒任务：' + $before.Text + '。'; return $res }
+    if ($before.State -eq 'missing') { $res.Message = '当前 MAA 任务队列没有“开始唤醒”任务，无法单独修改其状态。'; return $res }
+    $wantState = 'disabled'; $wantText = '未启用'
+    if ($Enabled) { $wantState = 'enabled'; $wantText = '已启用' }
+    if ($before.State -eq $wantState) {
+      $res.Ok = $true; $res.NewState = $before.State; $res.Message = '“开始唤醒”任务已处于' + $wantText + '状态，无需修改。'
+      return $res
+    }
+    $j = Read-MaaGuiConfig -Path $path
+    if (-not $j) { $res.Message = '重新读取 gui.new.json 失败，未修改配置。'; return $res }
+    $profile = $before.Profile
+    $conf = $null
+    if ($j.PSObject.Properties['Configurations'] -and $j.Configurations) {
+      $confProp = $j.Configurations.PSObject.Properties[$profile]
+      if ($confProp) { $conf = $confProp.Value }
+    }
+    if (-not $conf) { $res.Message = '重新定位当前 MAA 任务队列失败，未修改配置。'; return $res }
+    $tasks = @($conf.TaskQueue | Where-Object { $null -ne $_ -and (Test-MaaStartUpTask $_) })
+    if ($tasks.Count -eq 0) { $res.Message = '当前 MAA 任务队列没有“开始唤醒”任务，未修改配置。'; return $res }
+    foreach ($t in $tasks) { $t.IsEnable = $Enabled }
+
+    $json = $j | ConvertTo-Json -Depth 100
+    $backup = $path + '.bak'
+    $tmp = $path + '.monitor.tmp'
+    Copy-Item -LiteralPath $path -Destination $backup -Force -ErrorAction Stop
+    $res.BackupPath = $backup
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+
+    $check = Read-MaaGuiConfig -Path $tmp
+    if (-not $check) { throw '临时配置文件不是有效 JSON' }
+    $checkTasks = @($check.Configurations.PSObject.Properties[$profile].Value.TaskQueue | Where-Object { $null -ne $_ -and (Test-MaaStartUpTask $_) })
+    if ($checkTasks.Count -ne $tasks.Count) { throw '临时配置中的开始唤醒任务数量不一致' }
+    foreach ($t in $checkTasks) {
+      if ((Get-MaaTaskEffectiveEnable -MaaConfig $check -Task $t) -ne $Enabled) { throw '临时配置的开始唤醒状态校验失败' }
+    }
+
+    $replaced = $false
+    try {
+      [IO.File]::Replace($tmp, $path, $null)
+      $replaced = $true
+    } catch {
+      Copy-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+      $replaced = $true
+    }
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    $after = Get-MaaStartUpTaskState -Cfg $Cfg
+    $res.NewState = $after.State
+    if (-not $after.Ok -or $after.State -ne $wantState) {
+      if ($replaced) { Copy-Item -LiteralPath $backup -Destination $path -Force -ErrorAction SilentlyContinue }
+      throw '写入后的开始唤醒状态校验失败，已尝试恢复原配置备份'
+    }
+    $res.Ok = $true; $res.Changed = $true
+    $res.Message = '已修改并校验“开始唤醒”任务状态：' + $before.Text + ' → ' + $after.Text + '。'
+    return $res
+  } catch {
+    if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    $res.Ok = $false; $res.Changed = $false
+    $res.Message = $_.Exception.Message
+    return $res
+  }
+}
+
+function Set-MaaStartUpTaskEnabled {
+  param($Cfg, [bool]$Enabled)
+  $res = [pscustomobject]@{
+    Ok = $false; Changed = $false; Enabled = $Enabled; BeforeState = ''; AfterState = '';
+    WasRunning = $false; RestartAttempted = $false; Restarted = $false;
+    Message = ''; ConfigPath = ''; BackupPath = ''
+  }
+  try {
+    $before = Get-MaaStartUpTaskState -Cfg $Cfg
+    $res.BeforeState = $before.State; $res.AfterState = $before.State; $res.ConfigPath = $before.ConfigPath
+    if (-not $before.Ok) { $res.Message = '无法修改开始唤醒任务：' + $before.Text + '。'; return $res }
+    if ($before.State -eq 'missing') { $res.Message = '当前 MAA 任务队列没有“开始唤醒”任务，无法单独修改其状态。'; return $res }
+    $wantState = 'disabled'; $wantText = '未启用'
+    if ($Enabled) { $wantState = 'enabled'; $wantText = '已启用' }
+    if ($before.State -eq $wantState) {
+      $res.Ok = $true; $res.Message = '“开始唤醒”任务已处于' + $wantText + '状态，未修改配置，也未操作 MAA。'
+      return $res
+    }
+
+    $name = [string]$Cfg.MaaProcessName
+    if (-not $name) { $name = 'MAA' }
+    $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    if ($procs.Count -gt 0) {
+      $res.WasRunning = $true
+      try { Stop-GameMaa -Cfg $Cfg } catch {}
+      $left = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+      if ($left.Count -gt 0) {
+        $res.Message = '无法停止正在运行的 MAA（可能有其他实例或权限不足），未修改配置。'
+        return $res
+      }
+    }
+
+    $edit = Set-MaaStartUpTaskConfig -Cfg $Cfg -Enabled $Enabled
+    $res.BackupPath = [string]$edit.BackupPath
+    $res.AfterState = [string]$edit.NewState
+    if (-not $edit.Ok) {
+      $res.Message = [string]$edit.Message
+      if ($res.WasRunning) { $res.Message += ' MAA 当前已停止，请手动启动 MAA。' }
+      return $res
+    }
+    $res.Ok = $true; $res.Changed = [bool]$edit.Changed
+    if ($res.WasRunning) {
+      $res.RestartAttempted = $true
+      try { $null = Start-GameMaa -Cfg $Cfg } catch {}
+      $now = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+      if ($now.Count -gt 0) {
+        $res.Restarted = $true
+        $res.Message = [string]$edit.Message + ' 已重启 MAA 使新配置生效。'
+      } else {
+        $res.Message = [string]$edit.Message + ' 但自动重启 MAA 未成功，请手动启动 MAA。'
+      }
+    } else {
+      $res.Message = [string]$edit.Message + ' MAA 当前未运行，未启动 MAA。'
+    }
+    return $res
+  } catch {
+    $res.Ok = $false; $res.Changed = $false
+    $res.Message = '修改开始唤醒任务异常：' + $_.Exception.Message
+    return $res
+  }
+}
+
 # 状态文件（用于每日启动检查 & 通关记录）
 # ---------------- 每日首次打开（04:00 日界）与 MAA 任务计划 ----------------
 # ---------------- 启动 MAA / 点击 Link Start ----------------
@@ -695,11 +931,12 @@ function Get-MaaRoguelikeConfigReport {
   param($Cfg)
   $out = @()
   try {
+    $out += Get-MaaStartUpConfigReport -Cfg $Cfg
     $j = Read-MaaGuiConfig -Path (Get-MaaGuiConfigPath $Cfg)
-    if (-not $j) { return @('MAA自动肉鸽配置: 无法读取 gui.new.json') }
+    if (-not $j) { $out += 'MAA自动肉鸽配置: 无法读取 gui.new.json'; return $out }
     $tq = Get-ActiveMaaQueue $j
     $rl = Get-ActiveRoguelikeTask $tq
-    if (-not $rl) { return @('MAA自动肉鸽配置: 未找到自动肉鸽任务') }
+    if (-not $rl) { $out += 'MAA自动肉鸽配置: 未找到自动肉鸽任务'; return $out }
     $themeName = Get-GameDisplayThemeName ([string]$rl.Theme)
     $diffText = 'MAX'
     if ([string]$rl.Difficulty -ne '2147483647') { $diffText = [string]$rl.Difficulty }
