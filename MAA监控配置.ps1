@@ -50,22 +50,65 @@ public class MaaWinEnum {
   } catch { return '' }
 }
 
+function Get-MaaSearchRoots {
+  $roots = New-Object System.Collections.Generic.List[string]
+  # 便携版 MAA 可以放在任意盘符，不能只猜 C/D 盘。
+  try {
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+      try {
+        if ($drive.DriveType -eq [System.IO.DriveType]::Fixed -and $drive.IsReady) {
+          [void]$roots.Add($drive.RootDirectory.FullName)
+        }
+      } catch {}
+    }
+  } catch {}
+  foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+    if ($base -and (Test-Path -LiteralPath $base -PathType Container)) { [void]$roots.Add($base) }
+  }
+  $out = @()
+  foreach ($root in $roots) {
+    if ($out -notcontains $root) { $out += $root }
+  }
+  return $out
+}
+
+function Find-MaaExeInRoots {
+  param([string[]]$Roots = @())
+  foreach ($root in @($Roots)) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+    try {
+      # 不只匹配 MAA* 目录：用户也可能把便携版放在自定义名称的文件夹里。
+      foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+        $exe = Join-Path $dir.FullName 'MAA.exe'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+      }
+    } catch {}
+  }
+  return ''
+}
+
 function Get-DetectedPaths {
+  param([string]$ExistingMaaExe = '')
   $res = [ordered]@{ MaaExe = ''; AdbPath = ''; MuMuManager = ''; AdbAddress = ''; GuiLog = ''; AsstLog = ''; GameWindowMatch = '' }
   # MAA 可执行文件
   try {
     $p = Get-Process -Name 'MAA' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($p -and $p.Path) { $res.MaaExe = [string]$p.Path }
   } catch {}
+  # MAA 以管理员身份运行时，普通权限面板读不到进程的 Path；此时沿用向导里已经填好的有效 MAA 路径。
+  if (-not $res.MaaExe -and $ExistingMaaExe) {
+    try {
+      $candidate = ([string]$ExistingMaaExe).Trim()
+      if ($candidate.Length -ge 2 -and $candidate.StartsWith('"') -and $candidate.EndsWith('"')) {
+        $candidate = $candidate.Substring(1, $candidate.Length - 2).Trim()
+      }
+      if ($candidate -and (Split-Path -Leaf $candidate) -ieq 'MAA.exe' -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        $res.MaaExe = $candidate
+      }
+    } catch {}
+  }
   if (-not $res.MaaExe) {
-    foreach ($root in @('D:\', 'C:\', (Join-Path $env:LOCALAPPDATA 'Programs'), $env:ProgramFiles)) {
-      try {
-        Get-ChildItem -LiteralPath $root -Directory -Filter 'MAA*' -ErrorAction SilentlyContinue | ForEach-Object {
-          $exe = Join-Path $_.FullName 'MAA.exe'
-          if (-not $res.MaaExe -and (Test-Path -LiteralPath $exe)) { $res.MaaExe = $exe }
-        }
-      } catch {}
-    }
+    $res.MaaExe = Find-MaaExeInRoots -Roots (Get-MaaSearchRoots)
   }
   if (-not $res.MaaExe) {
     try {

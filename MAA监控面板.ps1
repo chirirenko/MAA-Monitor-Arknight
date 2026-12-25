@@ -707,14 +707,23 @@ function Show-SettingsDialog {
   $btnDetect.Text = '自动检测路径'; $btnDetect.Location = New-Object System.Drawing.Point(14, $y); $btnDetect.Size = New-Object System.Drawing.Size(116, 30)
   $btnDetect.Add_Click({
     try {
-      $det = Get-DetectedPaths
+      $det = Get-DetectedPaths -ExistingMaaExe ([string]$boxes['MaaExe'].Text)
       foreach ($k in @('MaaExe', 'GuiLog', 'AsstLog', 'AdbPath', 'GameWindowMatch', 'GamePackage')) {
         if ($det.$k) { $boxes[$k].Text = [string]$det.$k }
       }
       if ($boxes.ContainsKey('MuMuManager')) { $boxes['MuMuManager'].Text = [string]$det.MuMuManager }
       if ($det.AdbAddress) { $boxes['AdbAddress'].Text = [string]$det.AdbAddress }
       try { & $refreshDevices } catch {}
-      $status.Text = '已自动检测，请核对后保存。'
+      $required = [ordered]@{ MaaExe = 'MAA 程序路径'; GuiLog = 'gui.log 路径'; AsstLog = 'asst.log 路径'; AdbPath = 'adb.exe 路径' }
+      $missing = @()
+      foreach ($rk in $required.Keys) {
+        if (-not ([string]$boxes[$rk].Text).Trim()) { $missing += [string]$required[$rk] }
+      }
+      if ($missing.Count -gt 0) {
+        $status.Text = '自动检测未找到：' + ($missing -join '、') + '。请手动填写后保存。'
+      } else {
+        $status.Text = '已自动检测，请核对后保存。'
+      }
     } catch { $status.Text = '自动检测失败: ' + $_.Exception.Message }
   })
   $btnSave = New-Object System.Windows.Forms.Button
