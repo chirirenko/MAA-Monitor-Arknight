@@ -1361,3 +1361,80 @@ function Get-MaaRoguelikeLevelReport {
   if ($i.Image) { $out += ('文件: ' + $i.Image) }
   return ($out -join "`r`n")
 }
+
+# ---------------- 自动肉鸽原地续跑（不退出当前探索） ----------------
+function Get-MaaRoguelikeErrorTaskNames {
+  param([string]$ReportText)
+  $names = @()
+  if (-not $ReportText) { return @() }
+  # 只看本次报告的触发行，不能拿 gui.log 尾部里更早的错误来决定恢复方式。
+  $m = [regex]::Match($ReportText, '(?s)=== TRIGGER LINES ===[^\r\n]*\r?\n(.*?)(?=\r?\n=== |\z)')
+  if (-not $m.Success) { return @() }
+  $section = $m.Groups[1].Value
+  foreach ($hit in [regex]::Matches($section, '(?m)任务出错\s*[:：]\s*([^\r\n]+)')) {
+    $n = $hit.Groups[1].Value.Trim()
+    if ($n -and ($names -notcontains $n)) { $names += $n }
+  }
+  foreach ($hit in [regex]::Matches($section, '(?im)Task error\s*:\s*([^\r\n]+)')) {
+    $n = $hit.Groups[1].Value.Trim()
+    if ($n -and ($names -notcontains $n)) { $names += $n }
+  }
+  return @($names)
+}
+
+function Get-MaaRoguelikeResumePlan {
+  param($MaaConfig, [string]$ReportText = '')
+  # 返回实际要单次运行的“自动肉鸽”在任务队列中的索引。索引必须与 MAA UI 的 TaskList 行一一对应，
+  # 不能按可见名称选（用户可以建多个同名或改名的自动肉鸽）。
+  $plan = [pscustomobject]@{
+    Ok = $false; Index = -1; TaskCount = 0; Name = ''; Reason = ''; ErrorNames = @(); Candidates = @()
+  }
+  $plan.ErrorNames = @(Get-MaaRoguelikeErrorTaskNames -ReportText $ReportText)
+  if (-not $MaaConfig) { $plan.Reason = 'maa-config-unavailable'; return $plan }
+  try {
+    $profile = [string]$MaaConfig.Current
+    if (-not $profile) { $profile = 'Default' }
+    $conf = $null
+    if ($MaaConfig.PSObject.Properties['Configurations'] -and $MaaConfig.Configurations) {
+      $cp = $MaaConfig.Configurations.PSObject.Properties[$profile]
+      if ($cp) { $conf = $cp.Value }
+      if (-not $conf) {
+        $cp = $MaaConfig.Configurations.PSObject.Properties['Default']
+        if ($cp) { $conf = $cp.Value }
+      }
+    }
+    if (-not $conf) { $plan.Reason = 'maa-profile-unavailable'; return $plan }
+    $queue = @($conf.TaskQueue)
+    $plan.TaskCount = $queue.Count
+    $enabled = @()
+    for ($i = 0; $i -lt $queue.Count; $i++) {
+      $task = $queue[$i]
+      if ($null -eq $task) { continue }
+      $tt = [string]$task.TaskType
+      $typeProp = $task.PSObject.Properties['$type']
+      $isRogue = ($tt -eq 'Roguelike') -or ($typeProp -and ([string]$typeProp.Value -eq 'RoguelikeTask'))
+      if (-not $isRogue) { continue }
+      if (-not (Get-MaaTaskEffectiveEnable -MaaConfig $MaaConfig -Task $task)) { continue }
+      $name = [string]$task.Name
+      $name = $name.Trim()
+      if (-not $name) { $name = '自动肉鸽' } # MAA 中文界面的默认显示名
+      $enabled += [pscustomobject]@{ Index = $i; Name = $name }
+    }
+    $plan.Candidates = @($enabled)
+    if ($enabled.Count -eq 0) { $plan.Reason = 'no-enabled-roguelike'; return $plan }
+    if ($plan.ErrorNames.Count -eq 0) { $plan.Reason = 'no-task-error-in-report'; return $plan }
+    $matched = @()
+    foreach ($c in $enabled) {
+      if ($plan.ErrorNames -contains $c.Name) { $matched += $c }
+    }
+    if ($matched.Count -eq 0) { $plan.Reason = 'error-task-not-enabled-roguelike'; return $plan }
+    if ($matched.Count -gt 1) { $plan.Reason = 'ambiguous-roguelike-task'; return $plan }
+    $plan.Ok = $true
+    $plan.Index = [int]$matched[0].Index
+    $plan.Name = [string]$matched[0].Name
+    $plan.Reason = 'matched'
+  } catch {
+    $plan.Ok = $false; $plan.Reason = 'error:' + $_.Exception.Message
+  }
+  return $plan
+}

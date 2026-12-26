@@ -153,8 +153,18 @@ function Test-TitleScreen([string]$imgPath) {
 function Invoke-ToolScript {
   param([string]$ScriptPath, [string[]]$ScriptArgs, [int]$TimeoutMs = 20000)
   try {
-    $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$ScriptPath) + $ScriptArgs
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -PassThru
+    # Start-Process 不会替数组元素补引号；逐个按 Windows 命令行规则引用，兼容带空格的安装目录。
+    $quote = {
+      param([string]$v)
+      if ($null -eq $v) { $v = '' }
+      if ($v -notmatch '[\s"]' -and $v.Length -gt 0) { return $v }
+      $q = [regex]::Replace($v, '(\\*)"', '$1$1\"')
+      $q = [regex]::Replace($q, '(\\+)$', '$1$1')
+      return '"' + $q + '"'
+    }
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File ' + (& $quote $ScriptPath)
+    foreach ($av in @($ScriptArgs)) { $argLine += ' ' + (& $quote ([string]$av)) }
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
     if ($p.WaitForExit($TimeoutMs)) { return $p.ExitCode }
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
     return 124
@@ -253,6 +263,7 @@ $result = [ordered]@{
   unlockedSquads = @()
   lockedSquads = @()
   error = ''
+  mode = ''
 }
 
 try {
@@ -395,6 +406,69 @@ try {
   $actions = New-Object System.Collections.ArrayList
   if ($emuStarted) { [void]$actions.Add('start-emulator') }
 
+  # ---- 自动肉鸽出错：优先在原地“单次运行”自动肉鸽，绝不先退出当前探索 ----
+  # MAA 的“开始唤醒”需要主菜单，但自动肉鸽的 OneShot/RunTaskOnce 支持从当前运行中的界面继续。
+  # 仅当本次事件确实是“自动肉鸽”任务报错、MAA 仍在运行且该任务已启用时才走这条路径。
+  $resumePlan = $null
+  if ($Trigger -eq 'maa-event' -and $ReportFile -and (Test-Path -LiteralPath $ReportFile)) {
+    try {
+      . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
+      $reportText = [System.IO.File]::ReadAllText($ReportFile, [System.Text.Encoding]::UTF8)
+      $maaCfgForResume = Read-MaaGuiConfig (Get-MaaGuiConfigPath $cfg)
+      $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -ReportText $reportText
+      if (-not $resumePlan.Ok) {
+        Write-RecLog ('in-place roguelike resume not selected: ' + $resumePlan.Reason + ' errorNames=' + ($resumePlan.ErrorNames -join ','))
+      }
+    } catch {
+      Write-RecLog ('in-place roguelike resume check error: ' + $_.Exception.Message)
+    }
+  }
+
+  if ($resumePlan -and $resumePlan.Ok) {
+    $result.mode = 'roguelike-in-place'
+    Write-RecLog ('in-place roguelike resume selected: index=' + $resumePlan.Index + ' count=' + $resumePlan.TaskCount + ' name=' + $resumePlan.Name)
+    # maa-event 可能比 Idle: true 的日志早十几毫秒；右键“单次运行”只在 MAA idle 时可用。
+    $waitIdleUntil = (Get-Date).AddSeconds(20)
+    while ((Get-MaaGuiState) -eq 'running' -and (Get-Date) -lt $waitIdleUntil) { Start-Sleep -Milliseconds 500 }
+    $maaProc = Get-MaaProc
+    if (-not $maaProc) {
+      $result.error = 'maa-missing'
+      [void]$actions.Add('in-place-resume-failed')
+    } elseif ((Get-MaaGuiState) -ne 'idle') {
+      $result.error = 'maa-not-idle'
+      [void]$actions.Add('in-place-resume-failed')
+    } else {
+      $pos = Get-GuiLen
+      $resumeOut = Join-Path $LogDir 'roguelike-resume.json'
+      [void]$actions.Add('resume-roguelike-in-place')
+      $resumeArgs = @('-ProcessName', [string]$cfg.MaaProcessName, '-TaskIndex', [string]$resumePlan.Index, '-ExpectedTaskCount', [string]$resumePlan.TaskCount, '-OutFile', $resumeOut)
+      $rc = Invoke-ToolScript -ScriptPath (Join-Path $PSScriptRoot 'takeover_resume_roguelike.ps1') -ScriptArgs $resumeArgs -TimeoutMs 30000
+      Write-RecLog ('roguelike single-run ui rc=' + $rc + ' taskIndex=' + $resumePlan.Index)
+      if ($rc -eq 0) {
+        $started = Wait-GuiNew $pos 45 @('开始任务[:：]', 'Start Task Chain', 'Idle: true to false', '正在运行中')
+        if ($started) {
+          $result.success = $true
+          [void]$actions.Add('roguelike-single-run-started')
+        } else {
+          Write-RecLog 'in-place resume: single-run invoked but no start activity detected'
+          $result.error = 'roguelike-resume-start-timeout'
+          [void]$actions.Add('in-place-resume-failed')
+        }
+      } else {
+        Write-RecLog ('in-place resume: UI automation failed rc=' + $rc + ' detail=' + $resumeOut)
+        $result.error = 'roguelike-resume-ui-failed'
+        [void]$actions.Add('in-place-resume-failed')
+      }
+    }
+    if (-not $result.success) {
+      # 失败时保持 MAA 和当前探索原样，暂停自动恢复，避免 120 秒后的 maa-idle 升级成退出/重开。
+      try {
+        [System.IO.File]::WriteAllText((Join-Path $StateDir 'paused.flag'), ('in-place roguelike resume failed at ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), [System.Text.Encoding]::ASCII)
+        [void]$actions.Add('pause-auto-recovery')
+        Write-RecLog 'in-place roguelike resume failed; kept current run and set paused.flag'
+      } catch { Write-RecLog ('failed to set paused.flag after resume failure: ' + $_.Exception.Message) }
+    }
+  } else {
   $allowRestartGame = $true
   if ($cfg.PSObject.Properties.Name -contains 'AutoRestartGame' -and $null -ne $cfg.AutoRestartGame) { $allowRestartGame = [bool]$cfg.AutoRestartGame }
   $allowRestartMaa = $true
@@ -492,6 +566,7 @@ try {
       # no fallback escalation here; next event will escalate
     }
   }
+  }
 
   Start-Sleep -Seconds 6
   $result.stateAfter = Get-MaaGuiState
@@ -517,7 +592,7 @@ finally {
     $histPath = Join-Path $StateDir 'recovery-history.json'
     $hist2 = @()
     if (Test-Path -LiteralPath $histPath) { try { $hist2 = @(Get-Content -LiteralPath $histPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { $hist2 = @() } }
-    $entry = [ordered]@{ time = $result.time; trigger = $result.trigger; level = $result.level; success = [bool]$result.success; error = $result.error }
+    $entry = [ordered]@{ time = $result.time; trigger = $result.trigger; level = $result.level; success = [bool]$result.success; error = $result.error; mode = [string]$result.mode }
     $hist2 = @($hist2) + $entry
     if ($hist2.Count -gt 100) { $hist2 = @($hist2 | Select-Object -Last 100) }
     try { ($hist2 | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $histPath -Encoding UTF8 } catch {}
@@ -538,6 +613,7 @@ finally {
       [void]$body.AppendLine('时间: ' + $result.time)
       [void]$body.AppendLine('触发: ' + $result.trigger)
       [void]$body.AppendLine('接管等级: ' + $result.level + ' (1=点Link Start 2=重启游戏+点Link Start 3=重启游戏+MAA+点Link Start)')
+      if ([string]$result.mode -eq 'roguelike-in-place') { [void]$body.AppendLine('恢复方式: 原地单次运行自动肉鸽（不退出当前探索，不使用开始唤醒）') }
       [void]$body.AppendLine('结果: ' + $(if ($result.success) { '成功' } else { '失败' }))
       [void]$body.AppendLine('动作: ' + ($result.actions -join ', '))
       foreach ($gn in @($result.gameNotes)) { if ($gn) { [void]$body.AppendLine([string]$gn) } }
