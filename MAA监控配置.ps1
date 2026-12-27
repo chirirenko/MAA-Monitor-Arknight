@@ -437,3 +437,70 @@ function Get-NextDailyTimeHHmm {
   if ($target -le $Now.AddSeconds(5)) { $target = $target.AddDays(1) }
   return $target
 }
+
+# ---- 恢复进程的协作取消与状态读取 ----
+function Get-RecoveryCancelPath {
+  param([string]$StateDir)
+  return (Join-Path $StateDir 'recovery.cancel')
+}
+
+function Set-RecoveryCancelSignal {
+  param([string]$StateDir, [string]$Reason = 'user')
+  try {
+    if ($StateDir -and -not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+    $p = Get-RecoveryCancelPath -StateDir $StateDir
+    [System.IO.File]::WriteAllText($p, ([string]$Reason + ' ' + (Get-Date).ToString('o')), [System.Text.Encoding]::UTF8)
+    return $true
+  } catch { return $false }
+}
+
+function Clear-RecoveryCancelSignal {
+  param([string]$StateDir)
+  try { Remove-Item -LiteralPath (Get-RecoveryCancelPath -StateDir $StateDir) -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+function Get-RecoveryWorkerLease {
+  param([string]$StateDir)
+  try {
+    $p = Join-Path $StateDir 'recovery-worker.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $n = [int]$j.pid
+    if ($n -le 0) { return $null }
+    $proc = Get-Process -Id $n -ErrorAction SilentlyContinue
+    if (-not $proc) { return $null }
+    if ($j.startedIso) {
+      try {
+        $expected = [datetime]::Parse([string]$j.startedIso).ToUniversalTime()
+        $actual = $proc.StartTime.ToUniversalTime()
+        if ([Math]::Abs(($actual - $expected).TotalSeconds) -gt 3) { return $null }
+      } catch {}
+    }
+    $lp = 0
+    try { $lp = [int]$j.launcherPid } catch {}
+    return [pscustomobject]@{ Pid = $n; StartedIso = [string]$j.startedIso; Trigger = [string]$j.trigger; LauncherPid = $lp; Process = $proc }
+  } catch { return $null }
+}
+
+function ConvertTo-RecoveryHistoryArray {
+  param([AllowNull()][object]$InputObject, [int]$Depth = 0)
+  # 兼容 v1.2.0 曾把单条记录追加为 @($hist2)+$entry，PowerShell 将数组包进 value 的历史文件。
+  $out = New-Object System.Collections.ArrayList
+  if ($null -eq $InputObject -or $Depth -gt 4) { return @() }
+  if ($InputObject -is [System.Array]) {
+    foreach ($child in $InputObject) {
+      foreach ($rec in @(ConvertTo-RecoveryHistoryArray -InputObject $child -Depth ($Depth + 1))) { [void]$out.Add($rec) }
+    }
+    return @($out.ToArray())
+  }
+  $valueProp = $InputObject.PSObject.Properties['value']
+  $countProp = $InputObject.PSObject.Properties['Count']
+  if ($valueProp -and $countProp -and $null -ne $valueProp.Value) {
+    foreach ($child in @($valueProp.Value)) {
+      foreach ($rec in @(ConvertTo-RecoveryHistoryArray -InputObject $child -Depth ($Depth + 1))) { [void]$out.Add($rec) }
+    }
+  } elseif ($InputObject.PSObject.Properties['time'] -or $InputObject.PSObject.Properties['success']) {
+    [void]$out.Add($InputObject)
+  }
+  return @($out.ToArray())
+}

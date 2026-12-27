@@ -31,6 +31,13 @@ function Save-ResumeResult {
     [System.IO.File]::WriteAllText($OutFile, ($result | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($true)))
   } catch {}
 }
+function Set-ResumeStage([string]$Stage, [string]$Message = '') {
+  $result.stage = $Stage
+  $result.time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+  if ($Message) { $result.message = $Message }
+  Save-ResumeResult
+}
+Save-ResumeResult
 
 Add-Type @'
 using System;
@@ -88,7 +95,7 @@ try {
   $AE = [System.Windows.Automation.AutomationElement]
   $TS = [System.Windows.Automation.TreeScope]
   $CT = [System.Windows.Automation.ControlType]
-  $result.stage = 'find-process'
+  Set-ResumeStage 'find-process'
   $proc = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   if (-not $proc) { throw 'process-not-found' }
   $result.processId = $proc.Id
@@ -97,7 +104,7 @@ try {
   $root = $AE::FromHandle($hwnd)
   if (-not $root) { throw 'main-window-not-accessible' }
 
-  $result.stage = 'find-task-list'
+  Set-ResumeStage 'find-task-list'
   $listCond = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, 'TaskList')
   $taskList = $root.FindFirst($TS::Descendants, $listCond)
   if (-not $taskList) { throw 'task-list-not-found' }
@@ -108,7 +115,7 @@ try {
   if ($TaskIndex -lt 0 -or $TaskIndex -ge $items.Count) { throw 'task-index-out-of-range' }
   $item = $items.Item($TaskIndex)
 
-  $result.stage = 'check-target-toggle'
+  Set-ResumeStage 'check-target-toggle'
   $scroll = $null
   if ($item.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scroll)) {
     try { $scroll.ScrollIntoView(); Start-Sleep -Milliseconds 200 } catch {}
@@ -123,18 +130,18 @@ try {
   if ($result.toggle -ne 'On') { throw 'target-task-not-enabled-in-ui' }
   if ($DryRun) {
     $result.ok = $true
-    $result.stage = 'verified'
+    Set-ResumeStage 'verified'
     $result.invokeMethod = 'dry-run'
     $exitCode = 0
     return
   }
 
-  $result.stage = 'bring-maa-foreground'
+  Set-ResumeStage 'bring-maa-foreground'
   if ([TakeoverResumeNative]::GetForegroundWindow() -ne $hwnd) { [TakeoverResumeNative]::ForceForeground($hwnd) }
   if ([TakeoverResumeNative]::GetForegroundWindow() -ne $hwnd) { throw 'foreground-failed' }
   Start-Sleep -Milliseconds 500
 
-  $result.stage = 'open-task-context-menu'
+  Set-ResumeStage 'open-task-context-menu'
   $menuCandidates = @('单次运行', 'Run Once', '單次執行', '1回実行', '1회 실행')
   $pidCond = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, [int]$proc.Id)
   $menuTypeCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::MenuItem)
@@ -149,7 +156,7 @@ try {
     $cy = [int]($ry + $rh / 2.0)
     [TakeoverResumeNative]::RightClick($cx, $cy)
 
-    $result.stage = 'find-single-run-menu-item'
+    Set-ResumeStage 'find-single-run-menu-item'
     $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
       $foundMenu = $AE::RootElement.FindAll($TS::Descendants, $menuCond)
@@ -182,25 +189,16 @@ try {
   $mr = $targetMenu.Current.BoundingRectangle
   $mx = [int]($mr.X + $mr.Width / 2.0); $my = [int]($mr.Y + $mr.Height / 2.0)
 
-  $result.stage = 'invoke-single-run'
-  $invoked = $false
-  try {
-    $invoke = $null
-    if ($targetMenu.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-      $invoke.Invoke()
-      $result.invokeMethod = 'InvokePattern'
-      $invoked = $true
-    }
-  } catch { $result.message = 'InvokePattern: ' + $_.Exception.Message }
-  if (-not $invoked) {
-    [TakeoverResumeNative]::LeftClick($mx, $my)
-    $result.invokeMethod = 'left-click-fallback'
-  }
+  Set-ResumeStage 'invoke-single-run'
+  # WPF 的同步 InvokePattern 可能一直等到任务返回；桌面菜单用实体左键，UIA 只做定位和读回。
+  [TakeoverResumeNative]::LeftClick($mx, $my)
+  $result.invokeMethod = 'left-click'
   $result.ok = $true
-  $result.stage = 'invoked'
+  Set-ResumeStage 'invoked'
   $exitCode = 0
 } catch {
   $result.message = $_.Exception.Message
+  $result.stage = 'failed:' + [string]$result.stage
   if ($_.Exception.Message -eq 'context-menu-not-found' -or $_.Exception.Message -eq 'find-single-run-menu-item') {
     try { [TakeoverResumeNative]::Escape() } catch {}
   }

@@ -538,7 +538,7 @@ function Invoke-GameAgreeBiliPolicy {
 }
 
 function Invoke-GameToMainMenu {
-  param($Opts, [int]$MaxSteps = 10)
+  param($Opts, [int]$MaxSteps = 10, [switch]$StopOnUnknown)
   for ($i = 0; $i -lt $MaxSteps; $i++) {
     $sc = Get-GameScreenState -Opts $Opts -Tag ('nav' + $i)
     $st = $sc.State
@@ -571,13 +571,17 @@ function Invoke-GameToMainMenu {
       Start-Sleep -Milliseconds 1500
       continue
     }
+    # 只读恢复模式只允许明确无害的过渡页。集成战略地图/主题页可能被 OCR 误归类，不能猜 BACK。
+    if ($StopOnUnknown) { return @{ Ok = $false; State = $st; BlockedBack = $true; Screen = $sc } }
     if ($st -eq 'islist' -or $st -eq 'themehome' -or $st -eq 'longterm' -or $st -eq 'terminal') {
       # 按一次返回
       [void](Invoke-GameKeyEvent -Opts $Opts -KeyCode 4)
       Start-Sleep -Milliseconds 1100
       continue
     }
-    # 未知界面：先尝试 ESC（模拟器前台键盘），失败则 keyevent BACK
+    # 未知界面可能是肉鸽战斗地图。恢复流程只允许处理明确识别的前台状态，不能靠 ESC 盲退。
+    if ($StopOnUnknown) { return @{ Ok = $false; State = 'unknown'; StoppedUnknown = $true; Screen = $sc } }
+    # 普通的一键启动仍可尝试 ESC（模拟器前台键盘），失败则 keyevent BACK
     $sent = Send-GameEsc -Opts $Opts
     Start-Sleep -Milliseconds 1300
     if (-not $sent) { [void](Invoke-GameKeyEvent -Opts $Opts -KeyCode 4); Start-Sleep -Milliseconds 1000 }
@@ -1383,7 +1387,7 @@ function Get-MaaRoguelikeErrorTaskNames {
 }
 
 function Get-MaaRoguelikeResumePlan {
-  param($MaaConfig, [string]$ReportText = '')
+  param($MaaConfig, [string]$ReportText = '', [switch]$AllowWithoutError)
   # 返回实际要单次运行的“自动肉鸽”在任务队列中的索引。索引必须与 MAA UI 的 TaskList 行一一对应，
   # 不能按可见名称选（用户可以建多个同名或改名的自动肉鸽）。
   $plan = [pscustomobject]@{
@@ -1422,7 +1426,17 @@ function Get-MaaRoguelikeResumePlan {
     }
     $plan.Candidates = @($enabled)
     if ($enabled.Count -eq 0) { $plan.Reason = 'no-enabled-roguelike'; return $plan }
-    if ($plan.ErrorNames.Count -eq 0) { $plan.Reason = 'no-task-error-in-report'; return $plan }
+    if ($plan.ErrorNames.Count -eq 0) {
+      if ($AllowWithoutError) {
+        if ($enabled.Count -ne 1) { $plan.Reason = 'ambiguous-roguelike-task'; return $plan }
+        $plan.Ok = $true
+        $plan.Index = [int]$enabled[0].Index
+        $plan.Name = [string]$enabled[0].Name
+        $plan.Reason = 'unique-enabled-roguelike'
+        return $plan
+      }
+      $plan.Reason = 'no-task-error-in-report'; return $plan
+    }
     $matched = @()
     foreach ($c in $enabled) {
       if ($plan.ErrorNames -contains $c.Name) { $matched += $c }

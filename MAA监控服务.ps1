@@ -160,9 +160,16 @@ function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0) 
   }
   $running = $false
   if ($script:recoverProc) { try { $running = -not $script:recoverProc.HasExited } catch { $running = $false } }
-  if ($running) {
+  $existingWorker = Get-RecoveryWorkerLease -StateDir $StateDir
+  if ($running -or $existingWorker) {
     $script:pendingRecovery = @{ type = $Type; report = $Report; force = $Force }
-    Add-Event $Type 'queued while recovery running' $Report 'queued'
+    Add-Event $Type ('queued while recovery running' + $(if (-not $running -and $existingWorker) { ' workerPid=' + $existingWorker.Pid } else { '' })) $Report 'queued'
+    return
+  }
+  # 用户暂停/取消可能留下 recovery.cancel；新一轮必须显式清掉，否则 worker 会立即自取消。
+  Clear-RecoveryCancelSignal -StateDir $StateDir
+  if (Test-Path -LiteralPath $PauseFlag) {
+    Add-Event $Type 'suppressed by paused.flag' $Report 'paused'
     return
   }
   $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'MAA自动接管.ps1'), '-Trigger', $Type, '-ConfigFile', $ConfigFile)
@@ -176,6 +183,57 @@ function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0) 
   } catch {
     Add-Event 'auto-recover-start' ('failed: ' + $_.Exception.Message) $Report 'error'
   }
+}
+
+function Stop-RecoveryWorker {
+  param([int]$GraceMs = 12000, [string]$Reason = 'service-stop')
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  $wrapper = $script:recoverProc
+  $wasRunning = [bool]($lease -or ($wrapper -and -not $wrapper.HasExited))
+  if (-not $wasRunning) { return [pscustomobject]@{ Ok = $true; WasRunning = $false; ForceKilled = $false; ResidualPids = @(); Message = '没有运行中的恢复进程' } }
+  [void](Set-RecoveryCancelSignal -StateDir $StateDir -Reason $Reason)
+  $deadline = (Get-Date).AddMilliseconds($GraceMs)
+  while ((Get-Date) -lt $deadline) {
+    $wrapAlive = $false
+    if ($wrapper) { try { $wrapAlive = -not $wrapper.HasExited } catch {} }
+    $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+    if (-not $wrapAlive -and -not $lease) {
+      $script:recoverProc = $null
+      Write-SvcLog ('recovery worker stopped cooperatively reason=' + $Reason)
+      return [pscustomobject]@{ Ok = $true; WasRunning = $true; ForceKilled = $false; ResidualPids = @(); Message = '恢复进程已协作取消并退出' }
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  # 对真正不响应取消的进程才兜底强杀；强杀包装进程也会使 worker 的 launcher 检查失败而自取消。
+  $forceKilled = $false
+  if ($wrapper) {
+    try { if (-not $wrapper.HasExited) { Stop-Process -Id $wrapper.Id -Force -ErrorAction Stop; $forceKilled = $true } } catch {}
+  }
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  if ($lease) {
+    try { Stop-Process -Id $lease.Pid -Force -ErrorAction Stop; $forceKilled = $true } catch {}
+  }
+  $deadline2 = (Get-Date).AddSeconds(4)
+  while ((Get-Date) -lt $deadline2) {
+    $wrapAlive = $false
+    if ($wrapper) { try { $wrapAlive = -not $wrapper.HasExited } catch {} }
+    $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+    if (-not $wrapAlive -and -not $lease) { break }
+    Start-Sleep -Milliseconds 150
+  }
+  $still = @()
+  if ($wrapper) { try { if (-not $wrapper.HasExited) { $still += $wrapper.Id } } catch {} }
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  if ($lease) { $still += $lease.Pid }
+  $still = @($still | Select-Object -Unique)
+  if ($still.Count -eq 0) {
+    $script:recoverProc = $null
+    Write-SvcLog ('recovery worker stopped after force-kill reason=' + $Reason)
+    return [pscustomobject]@{ Ok = $true; WasRunning = $true; ForceKilled = $true; ResidualPids = @(); Message = '恢复进程未响应协作取消，已强制结束并确认退出' }
+  }
+  $msg = '恢复进程未能确认退出，残留 PID: ' + ($still -join ',')
+  Write-SvcLog $msg
+  return [pscustomobject]@{ Ok = $false; WasRunning = $true; ForceKilled = $forceKilled; ResidualPids = @($still); Message = $msg }
 }
 
 function Handle-ChildExit([pscustomobject]$Child, [string]$Name) {
@@ -227,6 +285,20 @@ if (Test-Path -LiteralPath $StopFlag) { Remove-Item -LiteralPath $StopFlag -Forc
 Write-SvcLog ('service started pid=' + $PID)
 Add-Event 'service-start' ('pid=' + $PID) '' ''
 
+# 上一次服务被强杀/异常退出时可能留下提升后的恢复 worker。先协作取消并确认它退出，
+# 再清除旧 cancel，避免新服务与旧 worker 同时操作 MAA/模拟器。
+$priorLease = Get-RecoveryWorkerLease -StateDir $StateDir
+if ($priorLease) {
+  Write-SvcLog ('found recovery worker from previous service pid=' + $priorLease.Pid + '; cancelling before startup')
+  $priorStop = Stop-RecoveryWorker -GraceMs 12000 -Reason 'service-startup-cleanup'
+  Write-SvcLog ('startup recovery cleanup: ' + $priorStop.Message)
+  if (-not $priorStop.Ok) {
+    Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+    exit 1
+  }
+}
+Clear-RecoveryCancelSignal -StateDir $StateDir
+
 # 启动时条件：处于断网时段 且 机器实际无网络 -> 关闭 MAA/MuMu 并睡眠，到联网时段自动唤醒并启动
 try {
   $planScript = Join-Path $PSScriptRoot 'MAA网络计划.ps1'
@@ -269,11 +341,16 @@ function Write-Heartbeat {
   }
   $recAlive = $false
   if ($script:recoverProc) { try { $recAlive = -not $script:recoverProc.HasExited } catch {} }
+  $workerLease = Get-RecoveryWorkerLease -StateDir $StateDir
+  $workerPid = 0
+  if ($workerLease) { $workerPid = [int]$workerLease.Pid }
   $hb = [ordered]@{
     time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     pid = $PID
     paused = (Test-Path -LiteralPath $PauseFlag)
-    recoveryRunning = $recAlive
+    recoveryRunning = [bool]($recAlive -or $workerLease)
+    recoveryWrapperPid = $(if ($script:recoverProc) { [int]$script:recoverProc.Id } else { 0 })
+    recoveryWorkerPid = $workerPid
     children = $map
     maaState = $lastMaaState
     maaAlive = $lastMaaAlive
@@ -295,9 +372,10 @@ while ($true) {
       try { [System.IO.File]::WriteAllText($PauseFlag, ('max-level ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), [System.Text.Encoding]::UTF8) } catch {}
     }
     Add-Event 'max-level-standby' 'max-level stop detected; auto recovery and non-inbox monitors stopped; inbox remains' '' 'standby'
-    if ($script:recoverProc) {
-      try { if (-not $script:recoverProc.HasExited) { Stop-Process -Id $script:recoverProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
-      $script:recoverProc = $null
+    if ($script:recoverProc -or (Get-RecoveryWorkerLease -StateDir $StateDir)) {
+      $maxStop = Stop-RecoveryWorker -GraceMs 12000 -Reason 'max-level-standby'
+      Write-SvcLog ('max-level recovery stop: ' + $maxStop.Message)
+      if ($maxStop.Ok) { $script:recoverProc = $null }
     }
     $script:pendingRecovery = $null
     foreach ($n in @($childDefs.Keys)) {
@@ -355,26 +433,40 @@ while ($true) {
   if ($script:recoverProc) {
     $rex = $false
     try { $rex = $script:recoverProc.HasExited } catch { $rex = $true }
-    if ($rex) {
+    $liveLease = Get-RecoveryWorkerLease -StateDir $StateDir
+    # 包装进程退出后仍可能有余下收尾的提升 worker（或服务曾异常丢跟踪）。
+    # 租约存在时保持 running，既不启动第二个恢复，也不提前清空跟踪。
+    if ($rex -and $liveLease) {
+      if (-not $script:warnedWrapperGone) {
+        $script:warnedWrapperGone = $true
+        Write-SvcLog ('recovery wrapper exited pid=' + $script:recoverProc.Id + ' but worker still alive pid=' + $liveLease.Pid)
+      }
+    } elseif ($rex) {
+      $script:warnedWrapperGone = $false
       $code = -1
       try { $code = $script:recoverProc.ExitCode } catch {}
+      $wrapperStarted = $null
+      try { $wrapperStarted = $script:recoverProc.StartTime } catch {}
       $lastOk = $false
       $lastErr = ''
       try {
         $lf = Join-Path $StateDir 'last-recover.json'
         if (Test-Path -LiteralPath $lf) {
-          $lo = Get-Content -LiteralPath $lf -Raw -Encoding UTF8 | ConvertFrom-Json
-          $lastOk = [bool]$lo.success
-          $lastErr = [string]$lo.error
+          $resultWritten = (Get-Item -LiteralPath $lf).LastWriteTime
+          if (-not $wrapperStarted -or $resultWritten -ge $wrapperStarted.AddSeconds(-1)) {
+            $lo = Get-Content -LiteralPath $lf -Raw -Encoding UTF8 | ConvertFrom-Json
+            $lastOk = [bool]$lo.success
+            $lastErr = [string]$lo.error
+          } else { $lastErr = 'stale-result' }
         }
-      } catch {}
+      } catch { $lastErr = 'result-read-error' }
       Add-Event 'auto-recover-end' ('exit=' + $code + ' success=' + $lastOk + ' error=' + $lastErr) '' 'done'
       $script:recoverProc = $null
       $idleSince = $null; $missingSince = $null; $hungSince = $null
       $stallSince = Get-Date
       $lastAsstLen = Get-ShareLen $cfg.AsstLog
       if ($script:pendingRecovery) {
-        if ($lastOk) { $script:pendingRecovery = $null }
+        if ($lastOk -or $lastErr -eq 'cancelled' -or $lastErr -eq 'paused') { $script:pendingRecovery = $null }
         else {
           $pr = $script:pendingRecovery
           $script:pendingRecovery = $null
@@ -517,7 +609,21 @@ foreach ($n in @($childDefs.Keys)) {
   }
 }
 if ($script:recoverProc) {
-  try { if (-not $script:recoverProc.HasExited) { Stop-Process -Id $script:recoverProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+  $endStop = Stop-RecoveryWorker -GraceMs 12000 -Reason 'service-stop'
+  Write-SvcLog ('service-stop recovery: ' + $endStop.Message)
+} else {
+  # 即使服务没有记录到包装进程，也不能遗漏旧版或异常情况遗留的 worker 租约。
+  if (Get-RecoveryWorkerLease -StateDir $StateDir) {
+    $endStop = Stop-RecoveryWorker -GraceMs 12000 -Reason 'service-stop'
+    Write-SvcLog ('service-stop orphan recovery: ' + $endStop.Message)
+  }
+}
+foreach ($n in @($childDefs.Keys)) {
+  $stoppedChild = $children[$n]
+  if ($stoppedChild -and $stoppedChild.Proc) {
+    try { if (-not $stoppedChild.Proc.HasExited) { [void]$stoppedChild.Proc.WaitForExit(2000) } } catch {}
+    try { if (-not $stoppedChild.Proc.HasExited) { Write-SvcLog ('child still present after stop: ' + $n + ' pid=' + $stoppedChild.Proc.Id) } } catch {}
+  }
 }
 Add-Event 'service-stop' ('pid=' + $PID) '' ''
 Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue

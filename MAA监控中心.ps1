@@ -114,13 +114,18 @@ function Get-StatusData {
   $lastRecover = $null
   $lr = Join-Path $StateDir 'last-recover.json'
   if (Test-Path -LiteralPath $lr) { try { $lastRecover = Get-Content -LiteralPath $lr -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+  $workerLease = $null
+  try { $workerLease = Get-RecoveryWorkerLease -StateDir $StateDir } catch {}
+  $recRunning = [bool]$workerLease
+  if (-not $recRunning -and $hb -and $hb.recoveryRunning -and $hbAge -ge 0 -and $hbAge -lt 15) { $recRunning = $true }
   return [pscustomobject]@{
     time = $now.ToString('yyyy-MM-dd HH:mm:ss')
     servicePid = $svcPid
     heartbeatAgeSec = $hbAge
     paused = (Test-Path -LiteralPath $PauseFlag)
     maxLevelStandby = (Test-Path -LiteralPath (Join-Path $StateDir 'max-level.flag'))
-    recoveryRunning = $(if ($hb) { [bool]$hb.recoveryRunning } else { $false })
+    recoveryRunning = $recRunning
+    recoveryWorkerPid = $(if ($workerLease) { [int]$workerLease.Pid } else { 0 })
     children = $childList
     maa = $maa
     maaState = $guiState
@@ -138,6 +143,7 @@ function Show-Status {
   if ($s.servicePid -gt 0) { [void]$lines.Add('服务: 运行中 pid=' + $s.servicePid + ' 心跳=' + $s.heartbeatAgeSec + '秒前') }
   else { [void]$lines.Add('服务: 未运行') }
   $st = '自动恢复: ' + $(if ($s.paused) { '已暂停 (paused.flag)' } else { '启用中' }) + ' 接管运行中=' + $s.recoveryRunning
+  if ($s.recoveryWorkerPid -gt 0) { $st += ' (worker pid=' + $s.recoveryWorkerPid + ')' }
   [void]$lines.Add($st)
   [void]$lines.Add('满级待机: ' + $(if ($s.maxLevelStandby) { '是（自动接管与其他监控已停止，仅保留邮件应答）' } else { '否' }))
   [void]$lines.Add('网络环境: ' + (Get-NetworkStatusText -ConfigFile $ConfigFile))
@@ -184,13 +190,60 @@ function Show-Check {
 }
 
 function Stop-StrayMonitors {
+  $still = @()
   try {
-    $pat = 'MAA事件监控\.ps1|MAA停滞监控\.ps1|MAA邮件应答\.ps1|MAA维护后恢复监控\.ps1|MAA部署卡住监控\.ps1|MAA自动接管\.ps1|MAA网络状态监控\.ps1'
+    $pat = 'MAA事件监控\.ps1|MAA停滞监控\.ps1|MAA邮件应答\.ps1|MAA维护后恢复监控\.ps1|MAA部署卡住监控\.ps1|MAA自动接管\.ps1|takeover_resume_roguelike\.ps1|MAA网络状态监控\.ps1'
     $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match $pat } | Where-Object { $_.ProcessId -ne $PID })
     foreach ($p in $procs) {
       try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
     }
+    $dl = (Get-Date).AddSeconds(3)
+    do {
+      Start-Sleep -Milliseconds 200
+      $still = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match $pat -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId)
+    } while ($still.Count -gt 0 -and (Get-Date) -lt $dl)
   } catch {}
+  return @($still)
+}
+
+function Get-RecoveryMatchingPids {
+  $ids = @()
+  try {
+    $ids = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'MAA自动接管\.ps1|takeover_resume_roguelike\.ps1' -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId)
+  } catch {}
+  return @($ids | Select-Object -Unique)
+}
+
+function Stop-RecoveryResidual {
+  param([int]$GraceSec = 12, [string]$Reason = 'monitor-control')
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  $match = @(Get-RecoveryMatchingPids)
+  if (-not $lease -and $match.Count -eq 0) { return [pscustomobject]@{ Ok = $true; WasRunning = $false; Message = '没有运行中的恢复进程' } }
+  [void](Set-RecoveryCancelSignal -StateDir $StateDir -Reason $Reason)
+  $dl = (Get-Date).AddSeconds($GraceSec)
+  do {
+    $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+    $match = @(Get-RecoveryMatchingPids)
+    if (-not $lease -and $match.Count -eq 0) { return [pscustomobject]@{ Ok = $true; WasRunning = $true; Message = '进行中的恢复已协作取消并确认退出' } }
+    Start-Sleep -Milliseconds 250
+  } while ((Get-Date) -lt $dl)
+  # 仅对超过宽限期的真正残留进程强制结束；随后必须复查，不能仅凭 Stop-Process 不报错就声称退出。
+  $ids = @()
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  if ($lease) { $ids += $lease.Pid; if ($lease.LauncherPid -gt 0) { $ids += $lease.LauncherPid } }
+  $ids += $match
+  foreach ($id in @($ids | Select-Object -Unique)) {
+    if ($id -and $id -ne $PID) { try { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } catch {} }
+  }
+  Start-Sleep -Seconds 2
+  $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+  $match = @(Get-RecoveryMatchingPids)
+  if (-not $lease -and $match.Count -eq 0) { return [pscustomobject]@{ Ok = $true; WasRunning = $true; Message = '恢复进程未及时响应取消，已强制结束并确认退出' } }
+  $left = @()
+  if ($lease) { $left += $lease.Pid }
+  $left += $match
+  $left = @($left | Select-Object -Unique)
+  return [pscustomobject]@{ Ok = $false; WasRunning = $true; Message = ('仍检测到恢复进程 pid=' + ($left -join ',')) }
 }
 
 function Invoke-AdbCmd {
@@ -216,6 +269,7 @@ function Start-DetachedService {
   $svcPid = Get-ServicePid
   if ($svcPid -gt 0) { Write-Output ('服务已在运行 pid=' + $svcPid); return }
   if (Test-Path -LiteralPath $StopFlag) { Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue }
+  Clear-RecoveryCancelSignal -StateDir $StateDir
   $svc = Join-Path $PSScriptRoot 'MAA监控服务.ps1'
   $cmdLine = '"' + $PowerShellExe + '" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $svc + '" -ConfigFile "' + $ConfigFile + '"'
   $started = $false
@@ -240,10 +294,10 @@ function Start-DetachedService {
 
 function Stop-All {
   $svcPid = Get-ServicePid
-  if ($svcPid -le 0 -and -not (Test-Path -LiteralPath $StopFlag)) {
-    Stop-StrayMonitors
-    Write-Output '服务未运行'
-  } else {
+  $hadService = ($svcPid -gt 0 -or (Test-Path -LiteralPath $StopFlag))
+  # 先发取消信号，所有接管/模拟器/Sleep 都在有界时间内看到它；即使服务被强杀或本来已不在，worker 也会自取消。
+  [void](Set-RecoveryCancelSignal -StateDir $StateDir -Reason 'stop-all')
+  if ($hadService) {
     [System.IO.File]::WriteAllText($StopFlag, (Get-Date).ToString('o'), [System.Text.Encoding]::UTF8)
     if ($svcPid -gt 0) {
       $dl = (Get-Date).AddSeconds(20)
@@ -254,12 +308,22 @@ function Stop-All {
       if (Get-Process -Id $svcPid -ErrorAction SilentlyContinue) {
         Write-Output ('服务未在 20 秒内退出，强制结束 pid=' + $svcPid)
         try { Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue } catch {}
+        Start-Sleep -Seconds 2
       }
     }
-    Stop-StrayMonitors
+  }
+  $stray = @(Stop-StrayMonitors)
+  $rr = Stop-RecoveryResidual -GraceSec 8 -Reason 'stop-all'
+  $svcStill = ($svcPid -gt 0 -and (Get-Process -Id $svcPid -ErrorAction SilentlyContinue))
+  if ($svcStill) {
+    Write-Output ('服务进程仍存在 pid=' + $svcPid + '，无法确认已停止。请检查权限或手动结束。')
+  } elseif (-not $rr.Ok -or $stray.Count -gt 0) {
+    Write-Output ('服务已退出，但仍有残留监控/恢复进程：' + $rr.Message + $(if ($stray.Count -gt 0) { '；stray pid=' + ($stray -join ',') } else { '' }))
+  } else {
+    if (-not $hadService) { Write-Output '服务未运行' }
     Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
-    Write-Output '服务已停止'
+    Write-Output '服务已停止，未检测到残留的监控或恢复进程。'
   }
 }
 
@@ -272,6 +336,9 @@ function Show-Events([int]$count = 10) {
 function Do-Recover {
   $trig = 'manual'
   if ($Arg1) { $trig = $Arg1 }
+  $existingLease = Get-RecoveryWorkerLease -StateDir $StateDir
+  if ($existingLease) { Write-Output ('已有恢复进程在运行 pid=' + $existingLease.Pid + '；请等待其结束，或先 pause 取消。'); return }
+  Clear-RecoveryCancelSignal -StateDir $StateDir
   $script = Join-Path $PSScriptRoot 'MAA自动接管.ps1'
   Write-Output ('调用 MAA自动接管.ps1 -Trigger ' + $trig + ' (可能需要一两分钟)...')
   & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $script -Trigger $trig -ConfigFile $ConfigFile
@@ -292,9 +359,18 @@ switch ($Command.ToLower()) {
   'stop' { Stop-All }
   'pause' {
     [System.IO.File]::WriteAllText($PauseFlag, (Get-Date).ToString('o'), [System.Text.Encoding]::UTF8)
-    Write-Output '已暂停自动恢复（监控仍在运行，仅不发自动接管）。恢复请用 resume。'
+    $pr = Stop-RecoveryResidual -GraceSec 12 -Reason 'user-pause'
+    if ($pr.Ok) { Write-Output ('已暂停自动恢复并取消正在进行的接管（' + $pr.Message + '）。恢复请用 resume。') }
+    else { Write-Output ('已写暂停标记，但取消接管尚未完全确认：' + $pr.Message) }
   }
   'resume' {
+    $lease = Get-RecoveryWorkerLease -StateDir $StateDir
+    $match = @(Get-RecoveryMatchingPids)
+    if ($lease -or $match.Count -gt 0) {
+      Write-Output ('恢复进程仍在退出中' + $(if ($lease) { ' pid=' + $lease.Pid } else { '' }) + '；为安全未清除取消信号，请稍后重试 resume。')
+      return
+    }
+    Clear-RecoveryCancelSignal -StateDir $StateDir
     Remove-Item -LiteralPath $PauseFlag -Force -ErrorAction SilentlyContinue
     Write-Output '已恢复自动接管。'
   }
@@ -365,8 +441,8 @@ MAA 监控中心
   wake-status    只读查询 MAA“开始唤醒”任务是否已启用
   start          启动常驻监控服务（脱离会话）
   stop           停止服务与全部监控子进程
-  pause          暂停自动接管（监控继续跑）
-  resume         恢复自动接管
+  pause          暂停并取消正在进行的自动接管（监控继续跑）
+  resume         清除暂停标记，恢复自动接管
   check          诊断一次并截取游戏画面
   events [N]     查看最近 N 条事件
   recover [原因] 立即执行一次自动接管

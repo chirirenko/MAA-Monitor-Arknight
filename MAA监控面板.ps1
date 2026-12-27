@@ -835,11 +835,10 @@ try {
   $script:trayPauseItem = New-Object System.Windows.Forms.ToolStripMenuItem
   $script:trayPauseItem.Text = '暂停自动接管'
   $script:trayPauseItem.Add_Click({
+    # 必须走中心命令：pause 不只写 paused.flag，还会取消并等待正在运行的恢复 worker/Sleep。
     try {
-      $flag = Join-Path $StateDir 'paused.flag'
-      if (Test-Path -LiteralPath $flag) { Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue }
-      else { [System.IO.File]::WriteAllText($flag, (Get-Date).ToString('o'), [System.Text.Encoding]::UTF8) }
-      Update-View
+      if (Test-Path -LiteralPath (Join-Path $StateDir 'paused.flag')) { Run-CliAsync 'resume' '恢复自动接管' }
+      else { Run-CliAsync 'pause' '暂停自动接管' }
     } catch {}
   })
   [void]$menu.Items.Add($script:trayPauseItem)
@@ -888,7 +887,7 @@ function Stop-MonitorOnExit {
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $p = [System.Diagnostics.Process]::Start($psi)
-    if ($p) { [void]$p.WaitForExit(30000) }
+    if ($p) { [void]$p.WaitForExit(60000) }
   } catch {}
 }
 $timer = New-Object System.Windows.Forms.Timer

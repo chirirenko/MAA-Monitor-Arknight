@@ -3,6 +3,7 @@
   [string]$ReportFile = '',
   [int]$ForceLevel = 0,
   [string]$ConfigFile = '',
+  [int]$LauncherPid = 0,
   [switch]$NoEmail
 )
 $ErrorActionPreference = 'Continue'
@@ -13,12 +14,22 @@ $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $pr = New-Object Security.Principal.WindowsPrincipal($id)
 if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-Trigger',$Trigger,'-ConfigFile',$ConfigFile,'-ForceLevel',[string]$ForceLevel)
+  $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-Trigger',$Trigger,'-ConfigFile',$ConfigFile,'-ForceLevel',[string]$ForceLevel,'-LauncherPid',[string]$PID)
   if ($ReportFile) { $argList += @('-ReportFile',$ReportFile) }
   if ($NoEmail) { $argList += '-NoEmail' }
   try {
     $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru
-    [void]$p.WaitForExit(600000)
+    # 只在“提升后的 worker 已退出”或“需要取消”时退出；不能因固定超时而让 worker 孤儿运行。
+    $wrapCfg = Get-MonitorConfig -ConfigFile $ConfigFile
+    $wrapCancel = Get-RecoveryCancelPath -StateDir ([string]$wrapCfg.StateDir)
+    $cancelSeen = $false
+    while (-not $p.HasExited) {
+      if (Test-Path -LiteralPath $wrapCancel) { $cancelSeen = $true }
+      Start-Sleep -Milliseconds 250
+    }
+    # 取消请求由提升后的 worker 自己收尾并移出租约；包装进程必须等它真正退出，
+    # 不能一看到 cancel 就退出让服务误以为恢复已经结束（旧版直接杀包装进程会留下孤儿 worker）。
+    if ($cancelSeen -and $p.ExitCode -eq 5) { exit 125 }
     exit $p.ExitCode
   } catch {
     Write-Output ('elevation failed: ' + $_.Exception.Message)
@@ -36,6 +47,61 @@ foreach ($d in @($StateDir, $LogDir, $ShotDir)) {
   if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 $LogPath = Join-Path $LogDir 'recover.log'
+$script:RecoveryLauncherPid = $LauncherPid
+$script:RecoveryCancelled = $false
+$script:RecoveryCancelReason = ''
+$script:WorkerLeasePath = Join-Path $StateDir 'recovery-worker.json'
+$script:WorkerLeaseOwned = $false
+
+function Test-RecoveryCancelled {
+  if ($script:RecoveryCancelled) { return $true }
+  if (Test-Path -LiteralPath (Get-RecoveryCancelPath -StateDir $StateDir)) {
+    $script:RecoveryCancelled = $true; $script:RecoveryCancelReason = 'cancel-signal'; return $true
+  }
+  if ($script:RecoveryLauncherPid -gt 0 -and -not (Get-Process -Id $script:RecoveryLauncherPid -ErrorAction SilentlyContinue)) {
+    $script:RecoveryCancelled = $true; $script:RecoveryCancelReason = 'launcher-exited'; return $true
+  }
+  return $false
+}
+
+function Assert-RecoveryActive {
+  if (Test-RecoveryCancelled) { throw ('RECOVERY_CANCELLED:' + $script:RecoveryCancelReason) }
+}
+
+function Wait-RecoverySleep([int]$Milliseconds) {
+  $until = (Get-Date).AddMilliseconds($Milliseconds)
+  while ((Get-Date) -lt $until) {
+    Assert-RecoveryActive
+    $left = ($until - (Get-Date)).TotalMilliseconds
+    if ($left -le 0) { break }
+    Start-Sleep -Milliseconds ([int][Math]::Min(200, [Math]::Max(1, $left)))
+  }
+  Assert-RecoveryActive
+}
+
+function Write-RecoveryLease {
+  try {
+    # 此时间必须与进程真实启动时间一致；不能等脚本加载几秒后才采样，否则会被误判为过期租约。
+    $st = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')
+    $lease = [ordered]@{
+      pid = $PID; startedIso = $st; trigger = $Trigger; launcherPid = $script:RecoveryLauncherPid
+      elevated = $true; time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    }
+    [System.IO.File]::WriteAllText($script:WorkerLeasePath, ($lease | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
+    $script:WorkerLeaseOwned = $true
+  } catch {}
+}
+
+function Remove-OwnRecoveryLease {
+  if (-not $script:WorkerLeaseOwned) { return }
+  try {
+    if (Test-Path -LiteralPath $script:WorkerLeasePath) {
+      $j = Get-Content -LiteralPath $script:WorkerLeasePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+      if ([int]$j.pid -eq $PID) { Remove-Item -LiteralPath $script:WorkerLeasePath -Force -ErrorAction SilentlyContinue }
+    }
+  } catch {}
+  $script:WorkerLeaseOwned = $false
+}
 
 function Write-RecLog([string]$m) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m
@@ -103,9 +169,17 @@ function Invoke-Adb {
   try {
     $psArgs = @('-s', $cfg.AdbAddress) + $AdbArgs
     $p = Start-Process -FilePath $cfg.AdbPath -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-      try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-      return @{ ok = $false; out = 'TIMEOUT'; code = 124 }
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while (-not $p.HasExited) {
+      if (Test-RecoveryCancelled) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        return @{ ok = $false; out = 'CANCELLED'; code = 125 }
+      }
+      if ((Get-Date) -ge $deadline) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        return @{ ok = $false; out = 'TIMEOUT'; code = 124 }
+      }
+      Start-Sleep -Milliseconds 120
     }
     $o = ''; $e = ''
     try { if (Test-Path -LiteralPath $out) { $o = [System.IO.File]::ReadAllText($out) } } catch {}
@@ -122,7 +196,12 @@ function Capture-Game([string]$name) {
   $path = Join-Path $ShotDir ('{0}_{1}.png' -f $name, (Get-Date -Format 'yyyyMMdd_HHmmss'))
   try {
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$cap,'-TitleMatch',$cfg.GameWindowMatch,'-OutFile',$path) -WindowStyle Hidden -PassThru
-    [void]$p.WaitForExit(15000)
+    $until = (Get-Date).AddSeconds(15)
+    while (-not $p.HasExited -and (Get-Date) -lt $until) {
+      if (Test-RecoveryCancelled) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}; return '' }
+      Start-Sleep -Milliseconds 120
+    }
+    if (-not $p.HasExited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
   } catch {}
   if (Test-Path -LiteralPath $path) { return $path }
   return ''
@@ -165,9 +244,19 @@ function Invoke-ToolScript {
     $argLine = '-NoProfile -ExecutionPolicy Bypass -File ' + (& $quote $ScriptPath)
     foreach ($av in @($ScriptArgs)) { $argLine += ' ' + (& $quote ([string]$av)) }
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
-    if ($p.WaitForExit($TimeoutMs)) { return $p.ExitCode }
-    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-    return 124
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    while (-not $p.HasExited) {
+      if ((Get-Command Test-RecoveryCancelled -ErrorAction SilentlyContinue) -and (Test-RecoveryCancelled)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        return 125
+      }
+      if ((Get-Date) -ge $deadline) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        return 124
+      }
+      Start-Sleep -Milliseconds 100
+    }
+    return $p.ExitCode
   } catch { return -1 }
 }
 
@@ -184,11 +273,11 @@ function Start-MaaApp {
   Write-RecLog 'MAA process missing, starting MAA'
   try { Start-Process -FilePath $cfg.MaaExe | Out-Null } catch { Write-RecLog ('failed to start MAA: ' + $_.Exception.Message); return $null }
   for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Seconds 1
+    Wait-RecoverySleep 1000
     $proc = Get-MaaProc
     if ($proc) { break }
   }
-  if ($proc) { Start-Sleep -Seconds 12 }
+  if ($proc) { Wait-RecoverySleep 12000 }
   return $proc
 }
 
@@ -197,15 +286,15 @@ function Restart-MaaApp {
   Get-Process -Name $cfg.MaaProcessName -ErrorAction SilentlyContinue | ForEach-Object {
     try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
   }
-  Start-Sleep -Seconds 3
+  Wait-RecoverySleep 3000
   try { Start-Process -FilePath $cfg.MaaExe | Out-Null } catch { Write-RecLog ('failed to start MAA: ' + $_.Exception.Message); return $null }
   $proc = $null
   for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Seconds 1
+    Wait-RecoverySleep 1000
     $proc = Get-MaaProc
     if ($proc) { break }
   }
-  if ($proc) { Start-Sleep -Seconds 12 }
+  if ($proc) { Wait-RecoverySleep 12000 }
   return $proc
 }
 
@@ -213,10 +302,10 @@ function Restart-GameApp {
   Write-RecLog 'restarting game app via adb'
   $r1 = Invoke-Adb -AdbArgs @('shell','am','force-stop',$cfg.GamePackage) -TimeoutSec 15
   Write-RecLog ('force-stop ok=' + $r1.ok + ' ' + $r1.out)
-  Start-Sleep -Seconds 2
+  Wait-RecoverySleep 2000
   $r2 = Invoke-Adb -AdbArgs @('shell','monkey','-p',$cfg.GamePackage,'-c','android.intent.category.LAUNCHER','1') -TimeoutSec 15
   Write-RecLog ('launch ok=' + $r2.ok + ' ' + $r2.out)
-  Start-Sleep -Seconds 25
+  Wait-RecoverySleep 25000
   for ($i = 0; $i -lt 4; $i++) {
     $shot = Capture-Game ('boot_' + $i)
     if ($shot -and (Test-TitleScreen $shot)) {
@@ -225,24 +314,49 @@ function Restart-GameApp {
       if ($cfg.StartTapY) { $tapY = [int]$cfg.StartTapY }
       $r3 = Invoke-Adb -AdbArgs @('shell','input','tap',[string]$tapX,[string]$tapY) -TimeoutSec 10
       Write-RecLog ('title START tap ok=' + $r3.ok)
-      Start-Sleep -Seconds 15
+      Wait-RecoverySleep 15000
       break
     }
-    Start-Sleep -Seconds 8
+    Wait-RecoverySleep 8000
   }
-  Start-Sleep -Seconds 15
+  Wait-RecoverySleep 15000
 }
 
 function Wait-GuiNew([long]$pos, [int]$timeoutSec, [string[]]$patterns) {
   $deadline = (Get-Date).AddSeconds($timeoutSec)
   while ((Get-Date) -lt $deadline) {
+    Assert-RecoveryActive
     $t = Read-NewGuiText $pos
     if ($t) {
       foreach ($pat in $patterns) { if ($t -match $pat) { return $true } }
     }
-    Start-Sleep -Seconds 2
+    Wait-RecoverySleep 1000
   }
   return $false
+}
+
+function Wait-MaaTaskStarted([long]$pos, [int]$timeoutSec = 45) {
+  # BeginRun 就写 Idle:false/正在运行中；真正提交任务后才有“开始任务/Start Task Chain”，
+  # 且连接模拟器失败时也会回到 idle。必须看到真实任务日志并复查仍在运行才算恢复成功。
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  $signalled = $false
+  while ((Get-Date) -lt $deadline) {
+    Assert-RecoveryActive
+    $t = Read-NewGuiText $pos
+    if ($t -and ($t -match '开始任务[:：]|Start Task Chain[:：]')) { $signalled = $true; break }
+    Wait-RecoverySleep 500
+  }
+  if (-not $signalled) { return $false }
+  Wait-RecoverySleep 1800
+  return ((Get-MaaGuiState) -eq 'running')
+}
+
+function Get-ResumeUiDetail([string]$Path) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '无进度文件' }
+  try {
+    $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    return ('stage=' + [string]$j.stage + ' message=' + [string]$j.message + ' ok=' + [string]$j.ok + ' method=' + [string]$j.invokeMethod)
+  } catch { return '进度文件无法读取' }
 }
 
 # ---------------- main ----------------
@@ -266,7 +380,9 @@ $result = [ordered]@{
   mode = ''
 }
 
+Write-RecoveryLease
 try {
+  Assert-RecoveryActive
   try {
     $fs = [System.IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
     try { $sw = New-Object System.IO.StreamWriter($fs); $sw.Write((Get-Date).ToString('o') + ' pid=' + $PID); $sw.Close() } finally { $fs.Dispose() }
@@ -297,7 +413,7 @@ try {
   $histPath = Join-Path $StateDir 'recovery-history.json'
   $hist = @()
   if (Test-Path -LiteralPath $histPath) {
-    try { $hist = @(Get-Content -LiteralPath $histPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { $hist = @() }
+    try { $hist = @(ConvertTo-RecoveryHistoryArray -InputObject (Get-Content -LiteralPath $histPath -Raw -Encoding UTF8 | ConvertFrom-Json)) } catch { $hist = @() }
   }
   $now = Get-Date
   $recentFail = 0
@@ -322,14 +438,19 @@ try {
   # ---- 确保模拟器在运行（若缺失则启动；MuMu 按默认设备启动）----
   $emuStarted = $false
   try {
+    Assert-RecoveryActive
     . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
     $script:GameConfigStateDir = [string]$StateDir
     $emu = Ensure-GameEmulator -Cfg $cfg -Ask
+    Assert-RecoveryActive
     if ($emu -and $emu.Ok) {
       if ($emu.Started) { $emuStarted = $true; Write-RecLog ('emulator started index=' + $emu.DeviceIndex + ' name=' + $emu.DeviceName) }
       else { Write-RecLog ('emulator already running index=' + $emu.DeviceIndex) }
     } else { Write-RecLog ('emulator ensure failed: ' + $(if ($emu) { $emu.Error } else { 'unknown' })) }
-  } catch { Write-RecLog ('emulator ensure error: ' + $_.Exception.Message) }
+  } catch {
+    if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
+    Write-RecLog ('emulator ensure error: ' + $_.Exception.Message)
+  }
 
   # ---- 只读检测：自动肉鸽是否因开局分队未解锁而失败（不修改 MAA 配置）----
   $lockedSquadFailure = $false
@@ -391,6 +512,7 @@ try {
       throw 'LOCKED_SQUAD_DETECTED'
     }
   } catch {
+    if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
     if ($_.Exception.Message -eq 'LOCKED_SQUAD_DETECTED') { throw }
     Write-RecLog ('locked squad check error: ' + $_.Exception.Message)
   }
@@ -406,30 +528,40 @@ try {
   $actions = New-Object System.Collections.ArrayList
   if ($emuStarted) { [void]$actions.Add('start-emulator') }
 
-  # ---- 自动肉鸽出错：优先在原地“单次运行”自动肉鸽，绝不先退出当前探索 ----
-  # MAA 的“开始唤醒”需要主菜单，但自动肉鸽的 OneShot/RunTaskOnce 支持从当前运行中的界面继续。
-  # 仅当本次事件确实是“自动肉鸽”任务报错、MAA 仍在运行且该任务已启用时才走这条路径。
+  # ---- 自动肉鸽出错或 MAA 空闲：原地“单次运行”自动肉鸽，绝不先退出当前探索 ----
+  # MAA 的“开始唤醒”需要主菜单；自动肉鸽的内置“单次运行”只临时启用所选任务，不落盘改勾选。
+  # maa-event 必须由本次触发的错误任务名匹配；maa-idle/manual 仅在 MAA 已空闲且唯一启用一个自动肉鸽时使用。
   $resumePlan = $null
-  if ($Trigger -eq 'maa-event' -and $ReportFile -and (Test-Path -LiteralPath $ReportFile)) {
+  $reportText = ''
+  $implicitResumeTrigger = @('maa-idle', 'manual', 'recover') -contains $Trigger
+  $wantResumeCheck = (($Trigger -eq 'maa-event') -and $ReportFile -and (Test-Path -LiteralPath $ReportFile)) -or ($implicitResumeTrigger -and $stateBefore -eq 'idle')
+  if ($wantResumeCheck) {
     try {
-      . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
-      $reportText = [System.IO.File]::ReadAllText($ReportFile, [System.Text.Encoding]::UTF8)
+      if (-not (Get-Command Get-MaaRoguelikeResumePlan -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1') }
       $maaCfgForResume = Read-MaaGuiConfig (Get-MaaGuiConfigPath $cfg)
-      $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -ReportText $reportText
+      if ($Trigger -eq 'maa-event') {
+        $reportText = [System.IO.File]::ReadAllText($ReportFile, [System.Text.Encoding]::UTF8)
+        $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -ReportText $reportText
+      } else {
+        $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -AllowWithoutError
+      }
       if (-not $resumePlan.Ok) {
         Write-RecLog ('in-place roguelike resume not selected: ' + $resumePlan.Reason + ' errorNames=' + ($resumePlan.ErrorNames -join ','))
       }
     } catch {
+      if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
       Write-RecLog ('in-place roguelike resume check error: ' + $_.Exception.Message)
     }
   }
+  Assert-RecoveryActive
 
   if ($resumePlan -and $resumePlan.Ok) {
     $result.mode = 'roguelike-in-place'
-    Write-RecLog ('in-place roguelike resume selected: index=' + $resumePlan.Index + ' count=' + $resumePlan.TaskCount + ' name=' + $resumePlan.Name)
+    Write-RecLog ('in-place roguelike resume selected: index=' + $resumePlan.Index + ' count=' + $resumePlan.TaskCount + ' name=' + $resumePlan.Name + ' reason=' + $resumePlan.Reason)
     # maa-event 可能比 Idle: true 的日志早十几毫秒；右键“单次运行”只在 MAA idle 时可用。
     $waitIdleUntil = (Get-Date).AddSeconds(20)
-    while ((Get-MaaGuiState) -eq 'running' -and (Get-Date) -lt $waitIdleUntil) { Start-Sleep -Milliseconds 500 }
+    while ((Get-MaaGuiState) -eq 'running' -and (Get-Date) -lt $waitIdleUntil) { Wait-RecoverySleep 500 }
+    Assert-RecoveryActive
     $maaProc = Get-MaaProc
     if (-not $maaProc) {
       $result.error = 'maa-missing'
@@ -440,23 +572,25 @@ try {
     } else {
       $pos = Get-GuiLen
       $resumeOut = Join-Path $LogDir 'roguelike-resume.json'
+      Remove-Item -LiteralPath $resumeOut -Force -ErrorAction SilentlyContinue
       [void]$actions.Add('resume-roguelike-in-place')
       $resumeArgs = @('-ProcessName', [string]$cfg.MaaProcessName, '-TaskIndex', [string]$resumePlan.Index, '-ExpectedTaskCount', [string]$resumePlan.TaskCount, '-OutFile', $resumeOut)
-      $rc = Invoke-ToolScript -ScriptPath (Join-Path $PSScriptRoot 'takeover_resume_roguelike.ps1') -ScriptArgs $resumeArgs -TimeoutMs 30000
-      Write-RecLog ('roguelike single-run ui rc=' + $rc + ' taskIndex=' + $resumePlan.Index)
+      $rc = Invoke-ToolScript -ScriptPath (Join-Path $PSScriptRoot 'takeover_resume_roguelike.ps1') -ScriptArgs $resumeArgs -TimeoutMs 45000
+      Assert-RecoveryActive
+      Write-RecLog ('roguelike single-run ui rc=' + $rc + ' taskIndex=' + $resumePlan.Index + ' ' + (Get-ResumeUiDetail $resumeOut))
       if ($rc -eq 0) {
-        $started = Wait-GuiNew $pos 45 @('开始任务[:：]', 'Start Task Chain', 'Idle: true to false', '正在运行中')
+        $started = Wait-MaaTaskStarted -Pos $pos -TimeoutSec 45
         if ($started) {
           $result.success = $true
           [void]$actions.Add('roguelike-single-run-started')
         } else {
-          Write-RecLog 'in-place resume: single-run invoked but no start activity detected'
+          Write-RecLog ('in-place resume: task start not confirmed; ' + (Get-ResumeUiDetail $resumeOut))
           $result.error = 'roguelike-resume-start-timeout'
           [void]$actions.Add('in-place-resume-failed')
         }
       } else {
         Write-RecLog ('in-place resume: UI automation failed rc=' + $rc + ' detail=' + $resumeOut)
-        $result.error = 'roguelike-resume-ui-failed'
+        if ($rc -eq 124) { $result.error = 'roguelike-resume-ui-timeout' } else { $result.error = 'roguelike-resume-ui-failed' }
         [void]$actions.Add('in-place-resume-failed')
       }
     }
@@ -469,106 +603,154 @@ try {
       } catch { Write-RecLog ('failed to set paused.flag after resume failure: ' + $_.Exception.Message) }
     }
   } else {
-  $allowRestartGame = $true
-  if ($cfg.PSObject.Properties.Name -contains 'AutoRestartGame' -and $null -ne $cfg.AutoRestartGame) { $allowRestartGame = [bool]$cfg.AutoRestartGame }
-  $allowRestartMaa = $true
-  if ($cfg.PSObject.Properties.Name -contains 'AutoRestartMaa' -and $null -ne $cfg.AutoRestartMaa) { $allowRestartMaa = [bool]$cfg.AutoRestartMaa }
+    $allowRestartGame = $true
+    if ($cfg.PSObject.Properties.Name -contains 'AutoRestartGame' -and $null -ne $cfg.AutoRestartGame) { $allowRestartGame = [bool]$cfg.AutoRestartGame }
+    $allowRestartMaa = $true
+    if ($cfg.PSObject.Properties.Name -contains 'AutoRestartMaa' -and $null -ne $cfg.AutoRestartMaa) { $allowRestartMaa = [bool]$cfg.AutoRestartMaa }
 
-  if ($level -ge 2 -and $allowRestartGame) {
-    [void]$actions.Add('restart-game')
-    Restart-GameApp
-  }
-
-  # ---- 游戏侧接管：在启动/操作 MAA 之前，确保回到主菜单（只读报告 MAA 配置，不修改） ----
-  $gameNotes = New-Object System.Collections.ArrayList
-  try {
-    . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
-    $script:GameConfigStateDir = [string]$StateDir
-    $gOpts = $null
-    for ($gi = 0; $gi -lt 12; $gi++) {
-      $gep = Find-GameAdb -Cfg $cfg
-      if ($gep) { $gOpts = @{ Cfg = $cfg; Adb = $gep.Adb; Addr = $gep.Addr }; break }
-      Start-Sleep -Seconds 5
+    if ($level -ge 2 -and $allowRestartGame) {
+      Assert-RecoveryActive
+      [void]$actions.Add('restart-game')
+      Restart-GameApp
+      Assert-RecoveryActive
     }
-    foreach ($l in (Get-MaaRoguelikeConfigReport -Cfg $cfg)) { [void]$gameNotes.Add([string]$l) }
-    if ($gOpts) {
-      Write-RecLog ('game-side: adb ' + $gOpts.Adb + ' ' + $gOpts.Addr)
-      $menuOk = $false
-      $gdl = (Get-Date).AddSeconds(150)
-      while ((Get-Date) -lt $gdl) {
-        $nav = Invoke-GameToMainMenu -Opts $gOpts -MaxSteps 4
-        if ($nav.Ok) { $menuOk = $true; break }
-        if ($nav.State -eq 'title') {
-          $tsc = Get-GameScreenState -Opts $gOpts -Tag 'title'
-          $tx = [int]($tsc.W * 0.505); $ty = [int]($tsc.H * 0.958)
-          if ($cfg.StartTapX) { $tx = [int]$cfg.StartTapX }
-          if ($cfg.StartTapY) { $ty = [int]$cfg.StartTapY }
-          [void](Invoke-GameTap -Opts $gOpts -X $tx -Y $ty)
-          Start-Sleep -Seconds 12
-        } else { Start-Sleep -Seconds 4 }
+
+    # ---- 普通唤醒路径：只处理明确识别为无害的界面，不把肉鸽地图/未知界面当作菜单来 ESC ----
+    $gameNotes = New-Object System.Collections.ArrayList
+    $menuConfirmed = $false
+    $menuBlocked = ''
+    try {
+      if (-not (Get-Command Invoke-GameToMainMenu -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1') }
+      $script:GameConfigStateDir = [string]$StateDir
+      $gOpts = $null
+      for ($gi = 0; $gi -lt 12; $gi++) {
+        Assert-RecoveryActive
+        $gep = Find-GameAdb -Cfg $cfg
+        if ($gep) { $gOpts = @{ Cfg = $cfg; Adb = $gep.Adb; Addr = $gep.Addr }; break }
+        Wait-RecoverySleep 5000
       }
-      if ($menuOk) { [void]$actions.Add('main-menu-ok') } else { [void]$actions.Add('main-menu-timeout'); [void]$gameNotes.Add('游戏主菜单: 未到达(超时)') }
-      Write-RecLog ('game-side: main menu ok=' + $menuOk)
-    } else {
-      Write-RecLog 'game-side: adb endpoint unavailable, skip main-menu check'
-      [void]$gameNotes.Add('adb 不可用，跳过主菜单检查')
-    }
-  } catch { Write-RecLog ('game-side takeover error: ' + $_.Exception.Message) }
-  $result.gameNotes = @($gameNotes)
-
-  if ($level -ge 3 -and $allowRestartMaa) {
-    [void]$actions.Add('restart-MAA')
-    $maaProc = Restart-MaaApp
-  } elseif (-not (Get-MaaProc)) {
-    [void]$actions.Add('start-MAA')
-    $maaProc = Start-MaaApp
-  } else {
-    $maaProc = Get-MaaProc
-  }
-
-  # ensure MAA idle before clicking Start
-  $state = Get-MaaGuiState
-  if ($state -eq 'running') {
-    [void]$actions.Add('stop-running-task')
-    $g0 = Get-GuiLen
-    [void](Click-MaaButton)
-    $idle = $false
-    $dl = (Get-Date).AddSeconds(70)
-    while ((Get-Date) -lt $dl) {
-      Start-Sleep -Seconds 2
-      if ((Get-MaaGuiState) -eq 'idle') { $idle = $true; break }
-    }
-    if (-not $idle) {
-      if ($allowRestartMaa) {
-        Write-RecLog 'MAA still running after stop click; restarting MAA'
-        [void]$actions.Add('stop-failed-restart-MAA')
-        $maaProc = Restart-MaaApp
+      foreach ($l in (Get-MaaRoguelikeConfigReport -Cfg $cfg)) { [void]$gameNotes.Add([string]$l) }
+      if ($gOpts) {
+        Write-RecLog ('game-side: adb ' + $gOpts.Adb + ' ' + $gOpts.Addr)
+        $gdl = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $gdl) {
+          Assert-RecoveryActive
+          $nav = Invoke-GameToMainMenu -Opts $gOpts -MaxSteps 4 -StopOnUnknown
+          Assert-RecoveryActive
+          if ($nav.Ok) { $menuConfirmed = $true; break }
+          if ($nav.State -eq 'title') {
+            $tsc = Get-GameScreenState -Opts $gOpts -Tag 'title'
+            $tx = [int]($tsc.W * 0.505); $ty = [int]($tsc.H * 0.958)
+            if ($cfg.StartTapX) { $tx = [int]$cfg.StartTapX }
+            if ($cfg.StartTapY) { $ty = [int]$cfg.StartTapY }
+            [void](Invoke-GameTap -Opts $gOpts -X $tx -Y $ty)
+            Wait-RecoverySleep 12000
+            continue
+          }
+          if ($nav.State -eq 'loading') { Wait-RecoverySleep 3000; continue }
+          $menuBlocked = [string]$nav.State
+          Write-RecLog ('game-side: stopped without ESC/BACK; state=' + $menuBlocked)
+          break
+        }
+        if ($menuConfirmed) { [void]$actions.Add('main-menu-ok') }
+        else {
+          if (-not $menuBlocked) { $menuBlocked = 'timeout' }
+          [void]$actions.Add('main-menu-not-confirmed')
+          [void]$gameNotes.Add('游戏主菜单未确认（state=' + $menuBlocked + '），已中止启动，未发送盲退按键或点击 Link Start')
+        }
+        Write-RecLog ('game-side: main menu confirmed=' + $menuConfirmed + ' state=' + $menuBlocked)
       } else {
-        Write-RecLog 'MAA still running after stop click; AutoRestartMaa disabled, skip restart'
+        $menuBlocked = 'adb-unavailable'
+        Write-RecLog 'game-side: adb endpoint unavailable; abort without navigation or Link Start'
+        [void]$gameNotes.Add('adb 不可用，无法确认主菜单，已中止启动且未点击 Link Start')
+      }
+    } catch {
+      if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
+      Write-RecLog ('game-side takeover error: ' + $_.Exception.Message)
+      $menuBlocked = 'exception'
+    }
+    $result.gameNotes = @($gameNotes)
+
+    if (-not $menuConfirmed) {
+      $result.error = 'main-menu-not-confirmed'
+      [void]$actions.Add('abort-link-start')
+      try {
+        [System.IO.File]::WriteAllText((Join-Path $StateDir 'paused.flag'), ('main menu not confirmed at ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' state=' + $menuBlocked), [System.Text.Encoding]::UTF8)
+        [void]$actions.Add('pause-auto-recovery')
+      } catch {}
+      Write-RecLog 'main menu not confirmed; aborted before Link Start and paused automatic recovery'
+    } else {
+      Assert-RecoveryActive
+      if ($level -ge 3 -and $allowRestartMaa) {
+        [void]$actions.Add('restart-MAA')
+        $maaProc = Restart-MaaApp
+      } elseif (-not (Get-MaaProc)) {
+        [void]$actions.Add('start-MAA')
+        $maaProc = Start-MaaApp
+      } else {
+        $maaProc = Get-MaaProc
+      }
+      Assert-RecoveryActive
+
+      # ensure MAA idle before clicking Start
+      $state = Get-MaaGuiState
+      if ($state -eq 'running') {
+        [void]$actions.Add('stop-running-task')
+        [void](Click-MaaButton)
+        Assert-RecoveryActive
+        $idle = $false
+        $dl = (Get-Date).AddSeconds(70)
+        while ((Get-Date) -lt $dl) {
+          Wait-RecoverySleep 2000
+          if ((Get-MaaGuiState) -eq 'idle') { $idle = $true; break }
+        }
+        if (-not $idle) {
+          if ($allowRestartMaa) {
+            Write-RecLog 'MAA still running after stop click; restarting MAA'
+            [void]$actions.Add('stop-failed-restart-MAA')
+            $maaProc = Restart-MaaApp
+          } else {
+            Write-RecLog 'MAA still running after stop click; AutoRestartMaa disabled, skip restart'
+          }
+        }
+      }
+
+      $maaProc = Get-MaaProc
+      if (-not $maaProc) {
+        Write-RecLog 'MAA still missing before start click'
+        $result.error = 'maa-missing'
+      } else {
+        $pos = Get-GuiLen
+        [void]$actions.Add('click-link-start')
+        $clicked = Click-MaaButton
+        Assert-RecoveryActive
+        if (-not $clicked) {
+          $result.error = 'maa-click-failed'
+          Write-RecLog 'MAA button click failed; task start not attempted'
+        } else {
+          $started = Wait-MaaTaskStarted -Pos $pos -TimeoutSec 45
+          if ($started) {
+            $result.success = $true
+            [void]$actions.Add('task-started')
+          } else {
+            Write-RecLog 'no real task start confirmed after click (BeginRun alone or a disconnected attempt is not success)'
+            $result.error = 'maa-start-not-confirmed'
+          }
+        }
       }
     }
   }
 
-  # now click Link Start
-  $maaProc = Get-MaaProc
-  if (-not $maaProc) {
-    Write-RecLog 'MAA still missing before start click'
-    $result.error = 'maa-missing'
-  } else {
-    $pos = Get-GuiLen
-    [void]$actions.Add('click-link-start')
-    [void](Click-MaaButton)
-    $started = Wait-GuiNew $pos 45 @('开始任务[:：]', 'Start Task Chain', 'Idle: true to false', '正在运行中')
-    if ($started) {
-      $result.success = $true
-    } else {
-      Write-RecLog 'no start activity detected after click'
-      # no fallback escalation here; next event will escalate
+  if (-not $result.success) {
+    if ($actions -notcontains 'pause-auto-recovery') {
+      try {
+        [System.IO.File]::WriteAllText((Join-Path $StateDir 'paused.flag'), ('recovery failed: ' + [string]$result.error + ' at ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), [System.Text.Encoding]::UTF8)
+        [void]$actions.Add('pause-auto-recovery')
+      } catch {}
     }
   }
-  }
-
-  Start-Sleep -Seconds 6
+  Assert-RecoveryActive
+  Wait-RecoverySleep 6000
   $result.stateAfter = Get-MaaGuiState
   $shotPost = Capture-Game 'recover_post'
   if ($shotPost) { $result.shots += $shotPost }
@@ -576,12 +758,20 @@ try {
   Write-RecLog ('result success=' + $result.success + ' stateBefore=' + $stateBefore + ' stateAfter=' + $result.stateAfter + ' actions=' + ($actions -join ','))
 }
 catch {
-  if ($_.Exception.Message -eq 'LOCKED_SQUAD_DETECTED') {
+  $catchMsg = $_.Exception.Message
+  if ($catchMsg -like 'RECOVERY_CANCELLED*') {
+    $result.success = $false
+    $result.error = 'cancelled'
+    if ($actions) { $result.actions = @($actions) }
+    if (@($result.actions) -notcontains 'cancelled') { $result.actions = @($result.actions) + 'cancelled' }
+    try { $result.stateAfter = Get-MaaGuiState } catch {}
+    Write-RecLog ('cancelled: ' + $catchMsg + '; skipped post-capture and report mail')
+  } elseif ($catchMsg -eq 'LOCKED_SQUAD_DETECTED') {
     $result.error = 'locked-squad'
     Write-RecLog 'locked-squad failure: MAA stopped; manual squad update required'
   } else {
-    $result.error = $_.Exception.Message
-    Write-RecLog ('ERROR: ' + $_.Exception.Message)
+    $result.error = $catchMsg
+    Write-RecLog ('ERROR: ' + $catchMsg)
   }
 }
 finally {
@@ -591,14 +781,14 @@ finally {
   try {
     $histPath = Join-Path $StateDir 'recovery-history.json'
     $hist2 = @()
-    if (Test-Path -LiteralPath $histPath) { try { $hist2 = @(Get-Content -LiteralPath $histPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { $hist2 = @() } }
+    if (Test-Path -LiteralPath $histPath) { try { $hist2 = @(ConvertTo-RecoveryHistoryArray -InputObject (Get-Content -LiteralPath $histPath -Raw -Encoding UTF8 | ConvertFrom-Json)) } catch { $hist2 = @() } }
     $entry = [ordered]@{ time = $result.time; trigger = $result.trigger; level = $result.level; success = [bool]$result.success; error = $result.error; mode = [string]$result.mode }
     $hist2 = @($hist2) + $entry
     if ($hist2.Count -gt 100) { $hist2 = @($hist2 | Select-Object -Last 100) }
-    try { ($hist2 | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $histPath -Encoding UTF8 } catch {}
+    try { [System.IO.File]::WriteAllText($histPath, (ConvertTo-Json -InputObject @($hist2) -Depth 5), (New-Object System.Text.UTF8Encoding($true))) } catch {}
   } catch {}
 
-  if (-not $NoEmail) {
+  if (-not $NoEmail -and [string]$result.error -ne 'cancelled') {
     try {
       $stateTxt = 'state before: ' + $result.stateBefore + "`r`nstate after: " + $result.stateAfter + "`r`n"
       $body = New-Object System.Text.StringBuilder
@@ -647,6 +837,7 @@ finally {
   }
 
   if ($gotLock) { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }
+  Remove-OwnRecoveryLease
 }
 
-if ($result.success) { exit 0 } elseif ($result.error -eq 'paused') { exit 4 } elseif ($result.error -eq 'lock-busy') { exit 3 } else { exit 1 }
+if ($result.success) { exit 0 } elseif ($result.error -eq 'cancelled') { exit 5 } elseif ($result.error -eq 'paused') { exit 4 } elseif ($result.error -eq 'lock-busy') { exit 3 } else { exit 1 }

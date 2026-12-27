@@ -489,10 +489,12 @@ function Build-Reply([string]$text, [string]$origSubject) {
     $postAction = 'stop-service'
   } elseif ($text -match '暂停|pause') {
     [IO.File]::WriteAllText($PauseFlag, (Get-Date).ToString('o'), [Text.Encoding]::UTF8)
+    [void](Set-RecoveryCancelSignal -StateDir $StateDir -Reason 'email-pause')
     $req = '暂停自动接管'
-    $extra = '已暂停自动接管（监控仍在运行，但不会自动点 Link Start / 重启；你手动玩时用这个）。'
+    $extra = '已暂停自动接管并正在取消进行中的恢复（监控仍在运行，但不会自动点 Link Start / 重启；确认恢复进程退出后再手动操作）。'
   } elseif ($text -match '恢复|resume') {
     Remove-Item -LiteralPath $PauseFlag -Force -ErrorAction SilentlyContinue
+    Clear-RecoveryCancelSignal -StateDir $StateDir
     $req = '恢复自动接管'
     $extra = '已恢复自动接管。'
   } elseif ($text -match '接管|recover') {
