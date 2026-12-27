@@ -322,19 +322,6 @@ function Restart-GameApp {
   Wait-RecoverySleep 15000
 }
 
-function Wait-GuiNew([long]$pos, [int]$timeoutSec, [string[]]$patterns) {
-  $deadline = (Get-Date).AddSeconds($timeoutSec)
-  while ((Get-Date) -lt $deadline) {
-    Assert-RecoveryActive
-    $t = Read-NewGuiText $pos
-    if ($t) {
-      foreach ($pat in $patterns) { if ($t -match $pat) { return $true } }
-    }
-    Wait-RecoverySleep 1000
-  }
-  return $false
-}
-
 function Wait-MaaTaskStarted([long]$pos, [int]$timeoutSec = 45) {
   # BeginRun 就写 Idle:false/正在运行中；真正提交任务后才有“开始任务/Start Task Chain”，
   # 且连接模拟器失败时也会回到 idle。必须看到真实任务日志并复查仍在运行才算恢复成功。
@@ -349,14 +336,6 @@ function Wait-MaaTaskStarted([long]$pos, [int]$timeoutSec = 45) {
   if (-not $signalled) { return $false }
   Wait-RecoverySleep 1800
   return ((Get-MaaGuiState) -eq 'running')
-}
-
-function Get-ResumeUiDetail([string]$Path) {
-  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '无进度文件' }
-  try {
-    $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    return ('stage=' + [string]$j.stage + ' message=' + [string]$j.message + ' ok=' + [string]$j.ok + ' method=' + [string]$j.invokeMethod)
-  } catch { return '进度文件无法读取' }
 }
 
 # ---------------- main ----------------
@@ -528,214 +507,79 @@ try {
   $actions = New-Object System.Collections.ArrayList
   if ($emuStarted) { [void]$actions.Add('start-emulator') }
 
-  # ---- 自动肉鸽出错或 MAA 空闲：原地“单次运行”自动肉鸽，绝不先退出当前探索 ----
-  # MAA 的“开始唤醒”需要主菜单；自动肉鸽的内置“单次运行”只临时启用所选任务，不落盘改勾选。
-  # maa-event 必须由本次触发的错误任务名匹配；maa-idle/manual 仅在 MAA 已空闲且唯一启用一个自动肉鸽时使用。
-  $resumePlan = $null
-  $reportText = ''
-  $implicitResumeTrigger = @('maa-idle', 'manual', 'recover') -contains $Trigger
-  $wantResumeCheck = (($Trigger -eq 'maa-event') -and $ReportFile -and (Test-Path -LiteralPath $ReportFile)) -or ($implicitResumeTrigger -and $stateBefore -eq 'idle')
-  if ($wantResumeCheck) {
-    try {
-      if (-not (Get-Command Get-MaaRoguelikeResumePlan -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1') }
-      $maaCfgForResume = Read-MaaGuiConfig (Get-MaaGuiConfigPath $cfg)
-      if ($Trigger -eq 'maa-event') {
-        $reportText = [System.IO.File]::ReadAllText($ReportFile, [System.Text.Encoding]::UTF8)
-        $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -ReportText $reportText
-      } else {
-        $resumePlan = Get-MaaRoguelikeResumePlan -MaaConfig $maaCfgForResume -AllowWithoutError
-      }
-      if (-not $resumePlan.Ok) {
-        Write-RecLog ('in-place roguelike resume not selected: ' + $resumePlan.Reason + ' errorNames=' + ($resumePlan.ErrorNames -join ','))
-      }
-    } catch {
-      if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
-      Write-RecLog ('in-place roguelike resume check error: ' + $_.Exception.Message)
-    }
-  }
-  Assert-RecoveryActive
+  # v1.2.1：停用“单次运行”原地续跑。所有自动恢复、手动接管和邮件接管
+  # 直接点击 MAA 的普通 Link Start；不再在游戏侧 OCR/菜单导航循环里操作键鼠。
+  $result.mode = 'direct-link-start'
+  $allowRestartMaa = $true
+  if ($cfg.PSObject.Properties.Name -contains 'AutoRestartMaa' -and $null -ne $cfg.AutoRestartMaa) { $allowRestartMaa = [bool]$cfg.AutoRestartMaa }
 
-  if ($resumePlan -and $resumePlan.Ok) {
-    $result.mode = 'roguelike-in-place'
-    Write-RecLog ('in-place roguelike resume selected: index=' + $resumePlan.Index + ' count=' + $resumePlan.TaskCount + ' name=' + $resumePlan.Name + ' reason=' + $resumePlan.Reason)
-    # maa-event 可能比 Idle: true 的日志早十几毫秒；右键“单次运行”只在 MAA idle 时可用。
-    $waitIdleUntil = (Get-Date).AddSeconds(20)
-    while ((Get-MaaGuiState) -eq 'running' -and (Get-Date) -lt $waitIdleUntil) { Wait-RecoverySleep 500 }
+  # 只读配置摘要用于报告；不参与恢复决策，也不修改 MAA。
+  $gameNotes = New-Object System.Collections.ArrayList
+  try {
+    if (Get-Command Get-MaaRoguelikeConfigReport -ErrorAction SilentlyContinue) {
+      foreach ($l in (Get-MaaRoguelikeConfigReport -Cfg $cfg)) { [void]$gameNotes.Add([string]$l) }
+    }
+  } catch { Write-RecLog ('config report error: ' + $_.Exception.Message) }
+  $result.gameNotes = @($gameNotes)
+
+  # 没有 MAA 窗口时只能先启动；这一步不做 UIA、不碰 MAA 配置。
+  $maaProc = Get-MaaProc
+  if (-not $maaProc) {
+    [void]$actions.Add('start-MAA')
+    $maaProc = Start-MaaApp
     Assert-RecoveryActive
+  }
+  $maaProc = Get-MaaProc
+  if (-not $maaProc) {
+    Write-RecLog 'MAA missing before direct Link Start'
+    $result.error = 'maa-missing'
+  } else {
+    # 普通 Link Start 是同一个按钮：运行中必须先停止并等 MAA 空闲；不自动重开游戏。
+    $state = Get-MaaGuiState
+    if ($state -eq 'running') {
+      [void]$actions.Add('stop-running-task')
+      [void](Click-MaaButton)
+      Assert-RecoveryActive
+      $idle = $false
+      $dl = (Get-Date).AddSeconds(70)
+      while ((Get-Date) -lt $dl) {
+        Wait-RecoverySleep 2000
+        if ((Get-MaaGuiState) -eq 'idle') { $idle = $true; break }
+      }
+      if (-not $idle) {
+        if ($allowRestartMaa) {
+          Write-RecLog 'MAA still running after stop click; restarting MAA before direct Link Start'
+          [void]$actions.Add('stop-failed-restart-MAA')
+          $maaProc = Restart-MaaApp
+          Assert-RecoveryActive
+        } else {
+          Write-RecLog 'MAA still running after stop click; AutoRestartMaa disabled'
+          $result.error = 'maa-not-idle'
+        }
+      }
+    }
     $maaProc = Get-MaaProc
-    if (-not $maaProc) {
+    if ($result.error) {
+      # 已记录无法进入空闲或重启失败的原因，不点击运行中的按钮。
+    } elseif (-not $maaProc) {
+      Write-RecLog 'MAA missing before direct Link Start click'
       $result.error = 'maa-missing'
-      [void]$actions.Add('in-place-resume-failed')
-    } elseif ((Get-MaaGuiState) -ne 'idle') {
-      $result.error = 'maa-not-idle'
-      [void]$actions.Add('in-place-resume-failed')
     } else {
       $pos = Get-GuiLen
-      $resumeOut = Join-Path $LogDir 'roguelike-resume.json'
-      Remove-Item -LiteralPath $resumeOut -Force -ErrorAction SilentlyContinue
-      [void]$actions.Add('resume-roguelike-in-place')
-      $resumeArgs = @('-ProcessName', [string]$cfg.MaaProcessName, '-TaskIndex', [string]$resumePlan.Index, '-ExpectedTaskCount', [string]$resumePlan.TaskCount, '-OutFile', $resumeOut)
-      $rc = Invoke-ToolScript -ScriptPath (Join-Path $PSScriptRoot 'takeover_resume_roguelike.ps1') -ScriptArgs $resumeArgs -TimeoutMs 45000
+      [void]$actions.Add('click-link-start')
+      $clicked = Click-MaaButton
       Assert-RecoveryActive
-      Write-RecLog ('roguelike single-run ui rc=' + $rc + ' taskIndex=' + $resumePlan.Index + ' ' + (Get-ResumeUiDetail $resumeOut))
-      if ($rc -eq 0) {
+      if (-not $clicked) {
+        $result.error = 'maa-click-failed'
+        Write-RecLog 'MAA button click failed before direct Link Start'
+      } else {
         $started = Wait-MaaTaskStarted -Pos $pos -TimeoutSec 45
         if ($started) {
           $result.success = $true
-          [void]$actions.Add('roguelike-single-run-started')
+          [void]$actions.Add('task-started')
         } else {
-          Write-RecLog ('in-place resume: task start not confirmed; ' + (Get-ResumeUiDetail $resumeOut))
-          $result.error = 'roguelike-resume-start-timeout'
-          [void]$actions.Add('in-place-resume-failed')
-        }
-      } else {
-        Write-RecLog ('in-place resume: UI automation failed rc=' + $rc + ' detail=' + $resumeOut)
-        if ($rc -eq 124) { $result.error = 'roguelike-resume-ui-timeout' } else { $result.error = 'roguelike-resume-ui-failed' }
-        [void]$actions.Add('in-place-resume-failed')
-      }
-    }
-    if (-not $result.success) {
-      # 失败时保持 MAA 和当前探索原样，暂停自动恢复，避免 120 秒后的 maa-idle 升级成退出/重开。
-      try {
-        [System.IO.File]::WriteAllText((Join-Path $StateDir 'paused.flag'), ('in-place roguelike resume failed at ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')), [System.Text.Encoding]::ASCII)
-        [void]$actions.Add('pause-auto-recovery')
-        Write-RecLog 'in-place roguelike resume failed; kept current run and set paused.flag'
-      } catch { Write-RecLog ('failed to set paused.flag after resume failure: ' + $_.Exception.Message) }
-    }
-  } else {
-    $allowRestartGame = $true
-    if ($cfg.PSObject.Properties.Name -contains 'AutoRestartGame' -and $null -ne $cfg.AutoRestartGame) { $allowRestartGame = [bool]$cfg.AutoRestartGame }
-    $allowRestartMaa = $true
-    if ($cfg.PSObject.Properties.Name -contains 'AutoRestartMaa' -and $null -ne $cfg.AutoRestartMaa) { $allowRestartMaa = [bool]$cfg.AutoRestartMaa }
-
-    if ($level -ge 2 -and $allowRestartGame) {
-      Assert-RecoveryActive
-      [void]$actions.Add('restart-game')
-      Restart-GameApp
-      Assert-RecoveryActive
-    }
-
-    # ---- 普通唤醒路径：只处理明确识别为无害的界面，不把肉鸽地图/未知界面当作菜单来 ESC ----
-    $gameNotes = New-Object System.Collections.ArrayList
-    $menuConfirmed = $false
-    $menuBlocked = ''
-    try {
-      if (-not (Get-Command Invoke-GameToMainMenu -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1') }
-      $script:GameConfigStateDir = [string]$StateDir
-      $gOpts = $null
-      for ($gi = 0; $gi -lt 12; $gi++) {
-        Assert-RecoveryActive
-        $gep = Find-GameAdb -Cfg $cfg
-        if ($gep) { $gOpts = @{ Cfg = $cfg; Adb = $gep.Adb; Addr = $gep.Addr }; break }
-        Wait-RecoverySleep 5000
-      }
-      foreach ($l in (Get-MaaRoguelikeConfigReport -Cfg $cfg)) { [void]$gameNotes.Add([string]$l) }
-      if ($gOpts) {
-        Write-RecLog ('game-side: adb ' + $gOpts.Adb + ' ' + $gOpts.Addr)
-        $gdl = (Get-Date).AddSeconds(60)
-        while ((Get-Date) -lt $gdl) {
-          Assert-RecoveryActive
-          $nav = Invoke-GameToMainMenu -Opts $gOpts -MaxSteps 4 -StopOnUnknown
-          Assert-RecoveryActive
-          if ($nav.Ok) { $menuConfirmed = $true; break }
-          if ($nav.State -eq 'title') {
-            $tsc = Get-GameScreenState -Opts $gOpts -Tag 'title'
-            $tx = [int]($tsc.W * 0.505); $ty = [int]($tsc.H * 0.958)
-            if ($cfg.StartTapX) { $tx = [int]$cfg.StartTapX }
-            if ($cfg.StartTapY) { $ty = [int]$cfg.StartTapY }
-            [void](Invoke-GameTap -Opts $gOpts -X $tx -Y $ty)
-            Wait-RecoverySleep 12000
-            continue
-          }
-          if ($nav.State -eq 'loading') { Wait-RecoverySleep 3000; continue }
-          $menuBlocked = [string]$nav.State
-          Write-RecLog ('game-side: stopped without ESC/BACK; state=' + $menuBlocked)
-          break
-        }
-        if ($menuConfirmed) { [void]$actions.Add('main-menu-ok') }
-        else {
-          if (-not $menuBlocked) { $menuBlocked = 'timeout' }
-          [void]$actions.Add('main-menu-not-confirmed')
-          [void]$gameNotes.Add('游戏主菜单未确认（state=' + $menuBlocked + '），已中止启动，未发送盲退按键或点击 Link Start')
-        }
-        Write-RecLog ('game-side: main menu confirmed=' + $menuConfirmed + ' state=' + $menuBlocked)
-      } else {
-        $menuBlocked = 'adb-unavailable'
-        Write-RecLog 'game-side: adb endpoint unavailable; abort without navigation or Link Start'
-        [void]$gameNotes.Add('adb 不可用，无法确认主菜单，已中止启动且未点击 Link Start')
-      }
-    } catch {
-      if ($_.Exception.Message -like 'RECOVERY_CANCELLED*') { throw }
-      Write-RecLog ('game-side takeover error: ' + $_.Exception.Message)
-      $menuBlocked = 'exception'
-    }
-    $result.gameNotes = @($gameNotes)
-
-    if (-not $menuConfirmed) {
-      $result.error = 'main-menu-not-confirmed'
-      [void]$actions.Add('abort-link-start')
-      try {
-        [System.IO.File]::WriteAllText((Join-Path $StateDir 'paused.flag'), ('main menu not confirmed at ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' state=' + $menuBlocked), [System.Text.Encoding]::UTF8)
-        [void]$actions.Add('pause-auto-recovery')
-      } catch {}
-      Write-RecLog 'main menu not confirmed; aborted before Link Start and paused automatic recovery'
-    } else {
-      Assert-RecoveryActive
-      if ($level -ge 3 -and $allowRestartMaa) {
-        [void]$actions.Add('restart-MAA')
-        $maaProc = Restart-MaaApp
-      } elseif (-not (Get-MaaProc)) {
-        [void]$actions.Add('start-MAA')
-        $maaProc = Start-MaaApp
-      } else {
-        $maaProc = Get-MaaProc
-      }
-      Assert-RecoveryActive
-
-      # ensure MAA idle before clicking Start
-      $state = Get-MaaGuiState
-      if ($state -eq 'running') {
-        [void]$actions.Add('stop-running-task')
-        [void](Click-MaaButton)
-        Assert-RecoveryActive
-        $idle = $false
-        $dl = (Get-Date).AddSeconds(70)
-        while ((Get-Date) -lt $dl) {
-          Wait-RecoverySleep 2000
-          if ((Get-MaaGuiState) -eq 'idle') { $idle = $true; break }
-        }
-        if (-not $idle) {
-          if ($allowRestartMaa) {
-            Write-RecLog 'MAA still running after stop click; restarting MAA'
-            [void]$actions.Add('stop-failed-restart-MAA')
-            $maaProc = Restart-MaaApp
-          } else {
-            Write-RecLog 'MAA still running after stop click; AutoRestartMaa disabled, skip restart'
-          }
-        }
-      }
-
-      $maaProc = Get-MaaProc
-      if (-not $maaProc) {
-        Write-RecLog 'MAA still missing before start click'
-        $result.error = 'maa-missing'
-      } else {
-        $pos = Get-GuiLen
-        [void]$actions.Add('click-link-start')
-        $clicked = Click-MaaButton
-        Assert-RecoveryActive
-        if (-not $clicked) {
-          $result.error = 'maa-click-failed'
-          Write-RecLog 'MAA button click failed; task start not attempted'
-        } else {
-          $started = Wait-MaaTaskStarted -Pos $pos -TimeoutSec 45
-          if ($started) {
-            $result.success = $true
-            [void]$actions.Add('task-started')
-          } else {
-            Write-RecLog 'no real task start confirmed after click (BeginRun alone or a disconnected attempt is not success)'
-            $result.error = 'maa-start-not-confirmed'
-          }
+          Write-RecLog 'no real task start confirmed after direct Link Start click'
+          $result.error = 'maa-start-not-confirmed'
         }
       }
     }
@@ -803,7 +647,6 @@ finally {
       [void]$body.AppendLine('时间: ' + $result.time)
       [void]$body.AppendLine('触发: ' + $result.trigger)
       [void]$body.AppendLine('接管等级: ' + $result.level + ' (1=点Link Start 2=重启游戏+点Link Start 3=重启游戏+MAA+点Link Start)')
-      if ([string]$result.mode -eq 'roguelike-in-place') { [void]$body.AppendLine('恢复方式: 原地单次运行自动肉鸽（不退出当前探索，不使用开始唤醒）') }
       [void]$body.AppendLine('结果: ' + $(if ($result.success) { '成功' } else { '失败' }))
       [void]$body.AppendLine('动作: ' + ($result.actions -join ', '))
       foreach ($gn in @($result.gameNotes)) { if ($gn) { [void]$body.AppendLine([string]$gn) } }

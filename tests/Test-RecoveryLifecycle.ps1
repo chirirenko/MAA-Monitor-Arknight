@@ -7,7 +7,6 @@ $servicePath = Join-Path $repoRoot 'MAA监控服务.ps1'
 $centerPath = Join-Path $repoRoot 'MAA监控中心.ps1'
 $panelPath = Join-Path $repoRoot 'MAA监控面板.ps1'
 $mailPath = Join-Path $repoRoot 'MAA邮件应答.ps1'
-$uiHelperPath = Join-Path $repoRoot 'takeover_resume_roguelike.ps1'
 . $configPath
 
 $script:checkCount = 0
@@ -155,9 +154,9 @@ try {
   $flat = @(ConvertTo-RecoveryHistoryArray -InputObject $legacy)
   Assert-Equal $flat.Count 2 'legacy nested value arrays are flattened without losing entries'
   Assert-Equal ([string]$flat[0].time) 'a' 'flatten retains chronological first entry'
-  $record = '{"time":"c","success":true,"mode":"roguelike-in-place"}' | ConvertFrom-Json
+  $record = '{"time":"c","success":true,"mode":"direct-link-start"}' | ConvertFrom-Json
   $one = @(ConvertTo-RecoveryHistoryArray -InputObject $record)
-  Assert-True ($one.Count -eq 1 -and $one[0].mode -eq 'roguelike-in-place') 'a single history record is retained'
+  Assert-True ($one.Count -eq 1 -and $one[0].mode -eq 'direct-link-start') 'a single history record is retained'
   $emptyHist = @(ConvertTo-RecoveryHistoryArray -InputObject $null)
   Assert-Equal $emptyHist.Count 0 'null history is empty'
 
@@ -226,7 +225,6 @@ try {
   $centerText = [IO.File]::ReadAllText($centerPath, [Text.Encoding]::UTF8)
   $panelText = [IO.File]::ReadAllText($panelPath, [Text.Encoding]::UTF8)
   $mailText = [IO.File]::ReadAllText($mailPath, [Text.Encoding]::UTF8)
-  $uiText = [IO.File]::ReadAllText($uiHelperPath, [Text.Encoding]::UTF8)
 
   Assert-True ($workerText -match '\[int\]\$LauncherPid' -and $workerText -match "-LauncherPid") 'un-elevated wrapper hands its PID to the elevated worker'
   Assert-True ($workerText -match 'while \(-not \$p\.HasExited\)' -and $workerText -notmatch 'WaitForExit\(\d+\)') 'wrapper waits for the elevated worker instead of timing out into an orphan'
@@ -237,7 +235,7 @@ try {
   Assert-True ($serviceText -match 'service-startup-cleanup' -and $serviceText -match 'priorLease') 'new service cancels an old leased worker before starting monitors'
   Assert-True ($serviceText -match 'Stop-RecoveryWorker' -and $serviceText -match 'max-level-standby') 'max-level standby uses the same confirmed worker stop'
   Assert-True ($serviceText -match 'pendingRecovery' -and $serviceText -match "lastErr -eq 'cancelled'") 'cancelled recovery is not retried as a pending failure'
-  Assert-True ($centerText -match 'takeover_resume_roguelike\\\.ps1' -or $centerText -match 'takeover_resume_roguelike\.ps1') 'stop scans also recognize the elevated UI helper'
+  Assert-True ($centerText -notmatch 'takeover_resume_roguelike' -and $centerText -match 'Get-RecoveryWorkerLease') 'obsolete in-place UI helper is gone while worker lifecycle cleanup remains'
   Assert-True ($centerText -match '(?s)function Stop-StrayMonitors \{.*?return @\(\$still\)') 'stray monitor cleanup returns remaining PIDs instead of always claiming success'
   $stopAllBlock = [regex]::Match($centerText, '(?s)function Stop-All \{.*?(?=\r?\nfunction )').Value
   Assert-True ($stopAllBlock -match 'Set-RecoveryCancelSignal' -and $stopAllBlock -match 'Stop-RecoveryResidual' -and $stopAllBlock -match 'Stray|stray') 'stop-all sends cancel first and combines stray and worker cleanup'
@@ -251,7 +249,6 @@ try {
   Assert-True ($trayBlock -notmatch 'WriteAllText|Remove-Item') 'tray no longer writes flags behind the service back'
   Assert-True ($panelText -match 'WaitForExit\(60000\)') 'panel gives service cleanup enough time to finish'
   Assert-True ($mailText -match 'Set-RecoveryCancelSignal -StateDir \$StateDir -Reason .email-pause.' -and $mailText -match 'Clear-RecoveryCancelSignal -StateDir \$StateDir') 'email pause/resume also handles the cancel signal'
-  Assert-True ($uiText -match 'Set-ResumeStage' -and $serviceText -match 'Get-RecoveryWorkerLease') 'UI helper reports progress while the service tracks the worker lease'
 } finally {
   foreach ($p in $script:spawned) {
     try { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } } catch {}

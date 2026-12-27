@@ -192,7 +192,7 @@ function Show-Check {
 function Stop-StrayMonitors {
   $still = @()
   try {
-    $pat = 'MAA事件监控\.ps1|MAA停滞监控\.ps1|MAA邮件应答\.ps1|MAA维护后恢复监控\.ps1|MAA部署卡住监控\.ps1|MAA自动接管\.ps1|takeover_resume_roguelike\.ps1|MAA网络状态监控\.ps1'
+    $pat = 'MAA事件监控\.ps1|MAA停滞监控\.ps1|MAA邮件应答\.ps1|MAA维护后恢复监控\.ps1|MAA部署卡住监控\.ps1|MAA自动接管\.ps1|MAA网络状态监控\.ps1'
     $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match $pat } | Where-Object { $_.ProcessId -ne $PID })
     foreach ($p in $procs) {
       try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
@@ -209,7 +209,7 @@ function Stop-StrayMonitors {
 function Get-RecoveryMatchingPids {
   $ids = @()
   try {
-    $ids = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'MAA自动接管\.ps1|takeover_resume_roguelike\.ps1' -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId)
+    $ids = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -match 'MAA自动接管\.ps1' -and $_.ProcessId -ne $PID } | Select-Object -ExpandProperty ProcessId)
   } catch {}
   return @($ids | Select-Object -Unique)
 }
