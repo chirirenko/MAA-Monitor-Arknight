@@ -19,6 +19,8 @@ $LockFile = Join-Path $StateDir 'service.lock'
 $StopFlag = Join-Path $StateDir 'stop.flag'
 $PauseFlag = Join-Path $StateDir 'paused.flag'
 $MaxLevelFlag = Join-Path $StateDir 'max-level.flag'
+$RepeatStateFile = Join-Path $StateDir 'repeat-error-state.json'
+$ProgressPattern = '第\s*\d+\s*层|开始战斗[:：]|战斗完成|战斗失败|事件[:：]|已选择[:：]|识别到\s*\d+\s*个选项|已开始探索|肉鸽结算|节点[:：]|关卡[:：]|预见[:：]|获得收藏品|已放弃本次探索|探索结束|完成任务[:：](?!\s*自动肉鸽)'
 
 function Write-SvcLog([string]$m) {
   try { Add-Content -LiteralPath $SvcLog -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {}
@@ -137,7 +139,52 @@ function Test-AutoStartRunning {
   } catch { return $false }
 }
 
-function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0) {
+function Save-RepeatState {
+  try {
+    $o = [ordered]@{ count = [int]$script:repeatErrors; lastProgressAt = [string]$script:lastProgressAt }
+    [System.IO.File]::WriteAllText($RepeatStateFile, ($o | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
+  } catch {}
+}
+
+function Update-ProgressGauge {
+  try {
+    if (-not (Test-Path -LiteralPath $cfg.GuiLog)) { return }
+    $fs = [System.IO.File]::Open($cfg.GuiLog, 'Open', 'Read', 'ReadWrite')
+    try {
+      $len = [long]$fs.Length
+      if ($script:progressPos -lt 0 -or $script:progressPos -gt $len) { $script:progressPos = $len; return }
+      if ($len -eq $script:progressPos) { return }
+      [void]$fs.Seek($script:progressPos, 'Begin')
+      $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+      $t = $sr.ReadToEnd(); $sr.Dispose()
+      $script:progressPos = $len
+    } finally { $fs.Dispose() }
+    if (-not $t) { return }
+    foreach ($line in ($t -split "`r?`n")) {
+      if ($line -match $ProgressPattern) {
+        $script:lastProgressAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        if ($script:repeatErrors -ne 0) {
+          Write-SvcLog ('progress detected; reset repeat-error count=' + $script:repeatErrors + ' line=' + $line)
+          $script:repeatErrors = 0
+          Save-RepeatState
+        }
+        break
+      }
+    }
+  } catch { Write-SvcLog ('progress gauge error: ' + $_.Exception.Message) }
+}
+
+function Register-RepeatError([string]$Type) {
+  if ($Type -notin @('maa-event','maa-stall-short','maa-idle','maa-missing','maa-hung')) { return }
+  $script:repeatErrors++
+  Save-RepeatState
+  $thr = 3
+  try { if ($cfg.PSObject.Properties.Name -contains 'RepeatedErrorL3Threshold' -and $null -ne $cfg.RepeatedErrorL3Threshold) { $thr = [int]$cfg.RepeatedErrorL3Threshold } } catch {}
+  if ($thr -lt 2) { $thr = 2 }
+  Write-SvcLog ('repeated no-progress event count=' + $script:repeatErrors + '/' + $thr + ' lastProgress=' + [string]$script:lastProgressAt)
+}
+
+function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0, [switch]$NoRepeatCount) {
   if (Test-Path -LiteralPath $MaxLevelFlag) {
     Add-Event $Type 'suppressed by max-level.flag' $Report 'max-level-standby'
     return
@@ -157,6 +204,20 @@ function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0) 
   if (Test-NetworkCut -ConfigFile $ConfigFile) {
     Add-Event $Type 'suppressed by network cut window' $Report 'network-cut'
     return
+  }
+  if (-not $NoRepeatCount -and $Type -in @('maa-event','maa-stall-short','maa-idle','maa-missing','maa-hung')) {
+    Register-RepeatError $Type
+    $thr = 3
+    try { if ($cfg.PSObject.Properties.Name -contains 'RepeatedErrorL3Threshold' -and $null -ne $cfg.RepeatedErrorL3Threshold) { $thr = [int]$cfg.RepeatedErrorL3Threshold } } catch {}
+    if ($thr -lt 2) { $thr = 2 }
+    if ($script:repeatErrors -ge $thr) {
+      $Type = 'maa-repeat-error'
+      $Force = 3
+      Add-Event 'repeat-error-l3' ('no progress across ' + $script:repeatErrors + ' consecutive maa-events; escalating to L3') $Report 'l3'
+      # 触发 L3 后清零本轮计数，避免恢复期间排队的事件立刻再次触发 L3。
+      $script:repeatErrors = 0
+      Save-RepeatState
+    }
   }
   $running = $false
   if ($script:recoverProc) { try { $running = -not $script:recoverProc.HasExited } catch { $running = $false } }
@@ -330,6 +391,18 @@ $lastMaaAlive = $false
 $lastCheck = [datetime]::MinValue
 $lastHb = [datetime]::MinValue
 $lastCleanup = [datetime]::MinValue
+$script:repeatErrors = 0
+$script:lastProgressAt = ''
+try {
+  if (Test-Path -LiteralPath $RepeatStateFile) {
+    $rs = Get-Content -LiteralPath $RepeatStateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $rs -and $null -ne $rs.count) { $script:repeatErrors = [int]$rs.count }
+    if ($null -ne $rs -and $rs.lastProgressAt) { $script:lastProgressAt = [string]$rs.lastProgressAt }
+  }
+} catch {}
+$script:progressPos = Get-ShareLen $cfg.GuiLog
+if ($script:progressPos -lt 0) { $script:progressPos = 0 }
+Write-SvcLog ('repeat-error state loaded count=' + $script:repeatErrors + ' lastProgress=' + $script:lastProgressAt)
 
 function Write-Heartbeat {
   $map = [ordered]@{}
@@ -364,6 +437,7 @@ function Write-Heartbeat {
 
 while ($true) {
   if (Test-Path -LiteralPath $StopFlag) { Write-SvcLog 'stop.flag detected'; break }
+  Update-ProgressGauge
 
   $maxNow = Test-Path -LiteralPath $MaxLevelFlag
   if ($maxNow -and -not $script:maxStandby) {
@@ -466,12 +540,12 @@ while ($true) {
       $stallSince = Get-Date
       $lastAsstLen = Get-ShareLen $cfg.AsstLog
       if ($script:pendingRecovery) {
-        if ($lastOk -or $lastErr -eq 'cancelled' -or $lastErr -eq 'paused') { $script:pendingRecovery = $null }
+        $pr = $script:pendingRecovery
+        if (($lastOk -or $lastErr -eq 'cancelled' -or $lastErr -eq 'paused') -and $pr.type -ne 'maa-repeat-error') { $script:pendingRecovery = $null }
         else {
-          $pr = $script:pendingRecovery
           $script:pendingRecovery = $null
           Start-Sleep -Seconds 3
-          Request-Recovery $pr.type $pr.report $pr.force
+          Request-Recovery $pr.type $pr.report $pr.force -NoRepeatCount
         }
       }
     }

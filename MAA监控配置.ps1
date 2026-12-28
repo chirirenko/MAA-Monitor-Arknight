@@ -263,6 +263,7 @@ function Get-MonitorDefaults {
     AutoStartService = $false
     AutoRestartGame = $true
     AutoRestartMaa = $true
+    RepeatedErrorL3Threshold = 3
     WizardCompleted = $false
   }
 }

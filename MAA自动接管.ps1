@@ -433,6 +433,7 @@ try {
 
   # ---- 只读检测：自动肉鸽是否因开局分队未解锁而失败（不修改 MAA 配置）----
   $lockedSquadFailure = $false
+  if ($Trigger -ne 'maa-repeat-error') {
   try {
     $maaRlTask0 = $null
     try {
@@ -495,6 +496,7 @@ try {
     if ($_.Exception.Message -eq 'LOCKED_SQUAD_DETECTED') { throw }
     Write-RecLog ('locked squad check error: ' + $_.Exception.Message)
   }
+  }
 
   $maaProc = Get-MaaProc
   $stateBefore = Get-MaaGuiState
@@ -521,6 +523,18 @@ try {
     }
   } catch { Write-RecLog ('config report error: ' + $_.Exception.Message) }
   $result.gameNotes = @($gameNotes)
+
+  # 连续无进度错报达到阈值：直接执行真正的 L3（重启游戏 + 重启 MAA + 点 Link Start）
+  if ($Trigger -eq 'maa-repeat-error') {
+    $result.mode = 'l3-restart'
+    [void]$actions.Add('l3-restart-game')
+    Restart-GameApp
+    Assert-RecoveryActive
+    Wait-RecoverySleep 5000
+    [void]$actions.Add('l3-restart-MAA')
+    [void](Restart-MaaApp)
+    Assert-RecoveryActive
+  }
 
   # 没有 MAA 窗口时只能先启动；这一步不做 UIA、不碰 MAA 配置。
   $maaProc = Get-MaaProc
