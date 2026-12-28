@@ -97,10 +97,13 @@ while ($true) {
     [void]$sb.AppendLine("gui.log: " + $GuiLog)
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("=== TRIGGER LINES ===")
-    foreach ($h in $hits) { [void]$sb.AppendLine($h) }
-    if ($after) { [void]$sb.AppendLine(""); [void]$sb.AppendLine("=== FOLLOW-UP ==="); [void]$sb.AppendLine($after) }
+    [void]$sb.AppendLine("[注释] 这一段是触发本次监控的 MAA gui.log 原始行；每行下方的注释解释该行含义，无法解释时写「未知事件」。")
+    [void]$sb.AppendLine("[事件说明] " + (Get-MaaEventAnnotation -Type 'maa-event' -Detail '' -Lines $hits))
+    foreach ($h in $hits) { [void]$sb.AppendLine($h); [void]$sb.AppendLine("  注释：" + (Get-MaaLogLineAnnotation -Line $h)) }
+    if ($after) { [void]$sb.AppendLine(""); [void]$sb.AppendLine("=== FOLLOW-UP ==="); [void]$sb.AppendLine("[注释] 这一段是触发后立即新增的日志，通常显示 MAA 停止任务、报错汇总或 MAA 自带通知。"); [void]$sb.AppendLine($after) }
     try {
       [void]$sb.AppendLine(""); [void]$sb.AppendLine("=== gui.log TAIL (last 40 lines) ===")
+      [void]$sb.AppendLine("[注释] 这一段是触发时 gui.log 的最后 40 行，用于还原事件发生前后的任务执行顺序。")
       $fs = [System.IO.File]::Open($GuiLog, 'Open', 'Read', 'ReadWrite')
       try {
         $start = [Math]::Max(0, $fs.Length - 16384)
@@ -119,10 +122,12 @@ while ($true) {
       $mlStamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
       [void]$sb.AppendLine("")
       [void]$sb.AppendLine("=== MAX LEVEL STOP DETECTED ===")
+      [void]$sb.AppendLine("[注释] 这一段是 asst.log 中的满级证据：MAA 自动肉鸽因当前主题等级达到上限而停止，而不是普通任务出错。")
       [void]$sb.AppendLine("原因: " + $maxInfo.Reason + "（asst.log " + $maxInfo.Cutoff + " 之后）")
       foreach ($mlLine in $maxInfo.Lines) { [void]$sb.AppendLine($mlLine) }
       [void]$sb.AppendLine("")
       [void]$sb.AppendLine("=== 处理 ===")
+      [void]$sb.AppendLine("[注释] 这一段是监控采取的动作：进入满级待机、发邮件通知用户，只保留邮件应答。")
       [void]$sb.AppendLine("检测到自动肉鸽因等级满级停止：写 max-level.flag + paused.flag，服务进入满级待机（仅保留邮件应答，停止自动接管和其它监控）。")
       try { foreach ($cl in (Get-MaaRoguelikeConfigReport -Cfg $cfg)) { [void]$sb.AppendLine([string]$cl) } } catch {}
       [System.IO.File]::WriteAllText($reportPath, $sb.ToString(), [System.Text.Encoding]::UTF8)

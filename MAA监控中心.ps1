@@ -330,7 +330,10 @@ function Stop-All {
 function Show-Events([int]$count = 10) {
   $evs = Get-Events $count
   if ($evs.Count -eq 0) { Write-Output '(无事件记录)'; return }
-  foreach ($e in $evs) { Write-Output ('[' + $e.time + '] ' + $e.type + ' | ' + $e.detail + $(if ($e.report) { ' | ' + $e.report } else { '' })) }
+  foreach ($e in $evs) {
+    Write-Output ('[' + $e.time + '] ' + $e.type + ' | ' + $e.detail + $(if ($e.report) { ' | ' + $e.report } else { '' }))
+    try { Write-Output ('    注释: ' + (Get-MaaEventAnnotation -Type ([string]$e.type) -Detail ([string]$e.detail))) } catch { Write-Output '    注释: 未知事件' }
+  }
 }
 
 function Do-Recover {

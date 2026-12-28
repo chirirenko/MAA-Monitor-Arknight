@@ -13,6 +13,7 @@
 )
 
 . (Join-Path $PSScriptRoot 'MAA监控配置.ps1')
+. (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
 $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
 if (-not $GuiLog) { $GuiLog = [string]$cfg.GuiLog }
@@ -97,12 +98,17 @@ while ($true) {
     $reportPath = Join-Path $ReportDir ("report_maint_recover_" + $stamp + ".txt")
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("MAA maintenance recovery report - " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    [void]$sb.AppendLine("=== 报告注释 ===")
+    [void]$sb.AppendLine("[注释] 本报告由维护后恢复监控生成：维护窗口结束后，MAA 日志长时间没有活动，用于确认 MAA 是否卡住或没有启动。")
+    [void]$sb.AppendLine("[事件说明] " + (Get-MaaEventAnnotation -Type 'maint-recover' -Detail ''))
     [void]$sb.AppendLine(("No log activity for {0:F0}s after {1}; gui.log size={2}, asst.log size={3}" -f $quiet, $watch.ToString('yyyy-MM-dd HH:mm:ss'), $g, $a))
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("=== asst.log TAIL (last 8KB) ===")
+    [void]$sb.AppendLine("[注释] 这一段是 asst.log 的末尾，用来看 MAA 最后执行到哪一步。")
     [void]$sb.AppendLine((Get-LogTail $AsstLog 8192))
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("=== gui.log TAIL (last 8KB) ===")
+    [void]$sb.AppendLine("[注释] 这一段是 gui.log 的末尾，用来看任务队列和运行状态。")
     [void]$sb.AppendLine((Get-LogTail $GuiLog 8192))
     [System.IO.File]::WriteAllText($reportPath, $sb.ToString(), [System.Text.Encoding]::UTF8)
     Log ("REPORT: " + $reportPath)

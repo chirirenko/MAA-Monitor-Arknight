@@ -163,6 +163,8 @@ while ($true) {
         }
         [void]$lines.Add('')
         [void]$lines.Add('当前状态: 在线')
+        [void]$lines.Add('')
+        [void]$lines.Add('【报告注释】断网=网络连接中断；恢复联网=网络恢复，括号内为中断开始时间和持续时长。')
         [void]$lines.Add('完整日志: ' + $NetLog)
         $subj = 'MAA网络报告 ' + $now.ToString('MM-dd HH:mm') + ' 网络状态变化'
         $subjFile = Join-Path $StateDir 'net_report_subject.txt'

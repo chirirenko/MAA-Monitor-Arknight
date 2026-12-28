@@ -102,7 +102,8 @@ function Get-LiveStatusText {
           $rep = ''
           if ($e.report) { $rep = '  报告: ' + (Split-Path ([string]$e.report) -Leaf) }
           [void]$lines.Add('  [' + $e.time + '] ' + $e.type + ' | ' + $e.detail + $rep)
-        } catch { [void]$lines.Add('  ' + $l) }
+          try { [void]$lines.Add('      注释: ' + (Get-MaaEventAnnotation -Type ([string]$e.type) -Detail ([string]$e.detail))) } catch { [void]$lines.Add('      注释: 未知事件') }
+        } catch { [void]$lines.Add('  ' + $l); [void]$lines.Add('      注释: 未知事件') }
       }
     } catch {}
   }

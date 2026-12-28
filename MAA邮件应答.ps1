@@ -287,7 +287,11 @@ function Get-StatusReport {
       if ($evs.Count -gt 0) {
         [void]$lines.Add('最近事件：')
         foreach ($e in $evs) {
-          try { $o = $e | ConvertFrom-Json; [void]$lines.Add('  [' + $o.time + '] ' + $o.type + ' ' + $o.detail) } catch { [void]$lines.Add('  ' + $e) }
+          try {
+            $o = $e | ConvertFrom-Json
+            [void]$lines.Add('  [' + $o.time + '] ' + $o.type + ' ' + $o.detail)
+            try { [void]$lines.Add('      注释: ' + (Get-MaaEventAnnotation -Type ([string]$o.type) -Detail ([string]$o.detail))) } catch { [void]$lines.Add('      注释: 未知事件') }
+          } catch { [void]$lines.Add('  ' + $e); [void]$lines.Add('      注释: 未知事件') }
         }
       }
     } catch {}

@@ -441,6 +441,10 @@ while ($true) {
     $reportPath = Join-Path $ReportDir ("report_deploy_stuck_" + $stamp + ".txt")
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("MAA deploy/selection stuck watch report - " + $now.ToString('yyyy-MM-dd HH:mm:ss'))
+    [void]$sb.AppendLine("=== 报告注释 ===")
+    [void]$sb.AppendLine("[注释] 本报告由部署卡住监控生成：检测到战斗画面近似静止且 MAA 长时间没有点击，判定为部署或选中干员后卡住。")
+    [void]$sb.AppendLine("[字段说明] mad=连续截图差异（越小越静止）；orange=顶部战斗 HUD 的橙色占比；yellow=操作高亮区域黄色占比；deployUi=是否检测到部署界面高亮。")
+    [void]$sb.AppendLine("[处理说明] 监控已尝试用 adb 点击空白区域取消选中；如仍未恢复，可能触发更高级别的自动接管。")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("Detected: battle HUD + near-identical frames for " + $staticCount + " of last " + $StaticWindow + " polls (deploy highlight=" + $deployUi + ", MAA idle=" + $maaAge.ToString('N0') + "s)")
     [void]$sb.AppendLine(("Metrics before click: mad={0:N2} orange={1:N3}% yellow={2:N3}%" -f $mad, $orange, $yellow))

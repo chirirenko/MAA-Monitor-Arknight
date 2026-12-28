@@ -1365,3 +1365,69 @@ function Get-MaaRoguelikeLevelReport {
   if ($i.Image) { $out += ('文件: ' + $i.Image) }
   return ($out -join "`r`n")
 }
+
+function Get-MaaLogLineAnnotation {
+  param([string]$Line = '')
+  $s = [string]$Line
+  if (-not $s -or -not $s.Trim()) { return '未知事件' }
+  if ($s -match '任务出错[:：]\s*(.+?)\s*$') {
+    $task = $Matches[1].Trim()
+    return ('MAA 的『' + $task + '』任务出错并停止；监控会据此生成报告并触发自动接管。')
+  }
+  if ($s -match '任务已结束，以下任务出现错误') { return 'MAA 本轮任务链结束，并列出出错的子任务；通常表示任务异常终止。' }
+  if ($s -match '任务已全部完成') { return 'MAA 所有启用的任务已完成；监控通常会重新点 Link Start 开始下一轮挂机。' }
+  if ($s -match '开始任务[:：]\s*(.+?)\s*$') { return ('MAA 开始执行任务『' + $Matches[1].Trim() + '』。') }
+  if ($s -match '完成任务[:：]\s*(.+?)\s*$') { return ('MAA 完成任务『' + $Matches[1].Trim() + '』。') }
+  if ($s -match '开始战斗[:：]\s*(.+?)\s*$') { return ('MAA 进入关卡『' + $Matches[1].Trim() + '』战斗。') }
+  if ($s -match '战斗失败') { return 'MAA 报告战斗失败。' }
+  if ($s -match '战斗完成') { return 'MAA 报告战斗完成（战斗本身结束，不代表任务链成功）。' }
+  if ($s -match '游戏掉线') { return '游戏与 MAA 的连接掉线，MAA 会停止当前任务。' }
+  if ($s -match '连接错误|连接失败|已断开|正在连接|重连') { return 'MAA 与模拟器/游戏的连接状态变化或连接异常。' }
+  if ($s -match '任务日志输出已超过') { return 'MAA 任务日志长时间没有新输出，疑似卡住；停滞监控会触发自动接管。' }
+  if ($s -match 'Successfully sent Email notification|External notification provider') { return 'MAA 自带邮件通知已发送（这是 MAA 自己的通知，不是本监控工具发出的）。' }
+  if ($s -match 'Idle: (true|false) to (true|false)') { return 'MAA 运行状态切换（Idle true=空闲，false=运行中）。' }
+  if ($s -match '任务已结束') { return 'MAA 本轮任务已结束。' }
+  if ($s -match '正在运行中') { return 'MAA 开始运行任务队列。' }
+  if ($s -match '已停止') { return 'MAA 任务或监控被停止。' }
+  return '未知事件'
+}
+
+function Get-MaaEventAnnotation {
+  param([string]$Type = '', [string]$Detail = '', [string[]]$Lines = @())
+  $t = ([string]$Type).Trim().ToLowerInvariant()
+  $combined = ([string]$Detail) + "`n" + (@($Lines) -join "`n")
+  if ($combined -match '等级满级|肉鸽满级|max.?level|记录归档达到上限|CheckLevelMax') {
+    return '自动肉鸽因当前主题等级达到上限而停止；监控会转入满级待机、发邮件通知用户，并只保留邮件应答。'
+  }
+  if ($combined -match '开局分队未解锁|分队未解锁|未解锁的分队') {
+    return '自动肉鸽启动失败原因是开局分队未解锁；监控会停止 MAA、发邮件列出已解锁分队，等待用户手动修改配置。'
+  }
+  if ($combined -match 'repeat-error-l3|连续.*无进展.*L3|escalating to L3|forceLevel=3') {
+    return '连续多次出现无进展的错误事件，监控升级为 L3 级自动接管（重启游戏和 MAA 后再点 Link Start）。'
+  }
+  if ($t -eq 'maa-event') {
+    $lineNote = ''
+    $first = @($Lines | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1)
+    if ($first.Count -gt 0) { $lineNote = Get-MaaLogLineAnnotation -Line ([string]$first[0]) }
+    if ($lineNote -and $lineNote -ne '未知事件') { return ('MAA 日志触发了监控事件。' + $lineNote) }
+    return 'MAA 日志出现监控触发词，事件监控已生成报告并发起后续处理。'
+  }
+  if ($t -eq 'maa-stall') { return 'MAA 在运行状态下日志长时间没有更新，疑似卡死或无响应；停滞监控触发自动接管。' }
+  if ($t -eq 'auto-recover-start') { return '监控开始执行自动接管：检查游戏并重新点 MAA 的 Link Start，让任务恢复运行。' }
+  if ($t -eq 'auto-recover-end') {
+    if ($combined -match 'success=True') { return '自动接管脚本已结束，脚本报告执行成功；可继续观察后续日志确认任务是否恢复。' }
+    return '自动接管脚本已结束；如 success=False 或 error 非空，说明接管没有完全成功，需要查看报告。'
+  }
+  if ($t -eq 'repeat-error-l3') { return '连续多次错误且期间没有有效进展，监控升级为 L3 级接管（重启游戏、MAA 并重新点 Link Start）。' }
+  if ($t -eq 'service-start') { return '监控服务已启动。' }
+  if ($t -eq 'service-stop') { return '监控服务已被用户或关机命令停止。' }
+  if ($t -eq 'max-level-standby') { return '监控检测到肉鸽满级停止，已进入满级待机：停止自动接管和其它监控，只保留邮件应答。' }
+  if ($t -eq 'max-level-resume' -or $t -eq 'max-level-manual-resume') { return '满级待机已解除，监控子进程和自动接管恢复。' }
+  if ($t -eq 'net-sleep-prompt') { return '校园网断网时段到达，监控弹出提示询问用户是否进入睡眠模式。' }
+  if ($t -eq 'maint-recover') { return '维护窗口结束后 MAA 长时间没有日志活动，维护后恢复监控已触发检查/恢复。' }
+  if ($t -eq 'deploy-stuck') { return '检测到战斗画面近似静止且 MAA 长时间未点击，疑似部署/选中干员卡住，部署卡住监控已尝试点击空白区域。' }
+  if ($t -eq 'net-report' -or $combined -match '网络状态报告') { return '网络状态变化报告：记录了断网与恢复联网的时间和持续时长。' }
+  if ($t -match 'net') { return '网络监控事件：记录校园网/家用网连接状态变化或相关提醒。' }
+  if ($t -eq 'inbox') { return '邮件应答事件：处理了用户发来的邮件命令或状态查询。' }
+  return '未知事件'
+}

@@ -11,6 +11,7 @@
 )
 
 . (Join-Path $PSScriptRoot 'MAA监控配置.ps1')
+. (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
 $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
 if (-not $GuiLog) { $GuiLog = [string]$cfg.GuiLog }
@@ -91,13 +92,19 @@ while ($true) {
     $reportPath = Join-Path $ReportDir ("report_stall_watch_" + $stamp + ".txt")
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("MAA stall report - " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    [void]$sb.AppendLine("=== 报告注释 ===")
+    [void]$sb.AppendLine("[注释] 本报告由停滞监控生成：MAA 在运行状态下 asst.log 长时间没有更新，疑似卡死或无响应。")
+    [void]$sb.AppendLine("[事件说明] " + (Get-MaaEventAnnotation -Type 'maa-stall' -Detail $msg))
+    [void]$sb.AppendLine("")
     [void]$sb.AppendLine($msg)
     [void]$sb.AppendLine("asst.log: " + $AsstLog + "  gui.log: " + $GuiLog)
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("=== asst.log TAIL ===")
+    [void]$sb.AppendLine("[注释] 这一段是 asst.log 的末尾，用来看 MAA 最后执行到哪一步。")
     [void]$sb.AppendLine((Get-LogTail $AsstLog 16384))
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("=== gui.log TAIL ===")
+    [void]$sb.AppendLine("[注释] 这一段是 gui.log 的末尾，用来看任务队列和运行状态。")
     [void]$sb.AppendLine((Get-LogTail $GuiLog 8192))
     [System.IO.File]::WriteAllText($reportPath, $sb.ToString(), [System.Text.Encoding]::UTF8)
     Write-Output ("REPORT: " + $reportPath)
