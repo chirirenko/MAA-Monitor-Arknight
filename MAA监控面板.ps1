@@ -60,10 +60,25 @@ function Get-LiveStatusText {
       foreach ($p in $hb.children.PSObject.Properties) {
         $alive = $false
         try { if ($p.Value.pid -gt 0) { if (Get-Process -Id ([int]$p.Value.pid) -ErrorAction SilentlyContinue) { $alive = $true } } } catch {}
-        $childStr += ($p.Name + '=' + $(if ($alive) { 'OK' } else { 'DEAD' }) + '  ')
+        $disabled = $false; $childState = ''; $nextRetry = ''
+        try { if ($p.Value.PSObject.Properties['disabled']) { $disabled = [bool]$p.Value.disabled } } catch {}
+        try { if ($p.Value.PSObject.Properties['state']) { $childState = [string]$p.Value.state } } catch {}
+        try { if ($p.Value.PSObject.Properties['nextRetry']) { $nextRetry = [string]$p.Value.nextRetry } } catch {}
+        if ($disabled -or $childState -eq 'disabled') { $childLabel = 'DISABLED(未配置或无效)' }
+        elseif ($alive) { $childLabel = 'OK' }
+        elseif ($childState -eq 'backoff') { $childLabel = 'BACKOFF ' + $nextRetry }
+        elseif ($childState -eq 'standby') { $childLabel = 'STANDBY' }
+        else { $childLabel = 'DEAD' }
+        $childStr += ($p.Name + '=' + $childLabel + '  ')
       }
     }
     [void]$lines.Add('监控子进程: ' + $childStr.Trim())
+    $hasMailFlag = $false
+    try { $hasMailFlag = [bool]($hb.PSObject.Properties['mailConfigured']) } catch {}
+    if ($hasMailFlag) {
+      if ([bool]$hb.mailConfigured) { [void]$lines.Add('邮件应答: 已配置') }
+      else { [void]$lines.Add('邮件应答: 已禁用（' + [string]$hb.mailMessage + '）；其它监控照常运行') }
+    }
     [void]$lines.Add('接管运行中: ' + [bool]$hb.recoveryRunning + '   MAA状态(心跳): ' + $hb.maaState + ' / alive=' + [bool]$hb.maaAlive)
   } else {
     [void]$lines.Add('监控子进程: (无心跳数据)')

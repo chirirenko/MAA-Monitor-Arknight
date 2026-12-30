@@ -169,6 +169,7 @@ function Invoke-Adb {
   try {
     $psArgs = @('-s', $cfg.AdbAddress) + $AdbArgs
     $p = Start-Process -FilePath $cfg.AdbPath -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    try { $null = $p.Handle } catch {}
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while (-not $p.HasExited) {
       if (Test-RecoveryCancelled) {

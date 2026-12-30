@@ -9,6 +9,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'MAA监控配置.ps1')
 $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
+$mailCfgPath = Get-MonitorMailConfigPath -Config $cfg
+$mailReadiness = Get-MailConfigReadiness -ConfigFile $mailCfgPath
+if (-not $mailReadiness.Available) {
+  Write-Output ('mail responder disabled: ' + $mailReadiness.Message + ' [' + $mailReadiness.Reason + ']')
+  exit 20
+}
 . (Join-Path $PSScriptRoot 'maa-network-schedule.ps1')
 . (Join-Path $PSScriptRoot 'MAA游戏助手.ps1')
 $Workspace = [string]$cfg.Workspace
@@ -16,8 +22,6 @@ $StateDir = [string]$cfg.StateDir
 if (-not $StateFile) { $StateFile = Join-Path $Workspace 'inbox_watch_state.json' }
 $OwnerAddr = ''
 if ($cfg.PSObject.Properties.Name -contains 'OwnerEmail' -and $cfg.OwnerEmail) { $OwnerAddr = [string]$cfg.OwnerEmail }
-$mailCfgPath = Join-Path $PSScriptRoot 'mail-config.json'
-if ($cfg.PSObject.Properties.Name -contains 'MailConfigFile' -and $cfg.MailConfigFile) { $mailCfgPath = [string]$cfg.MailConfigFile }
 $mailCfg = Get-MailConfig -ConfigFile $mailCfgPath
 $user = [string]$mailCfg.User
 $pass = [string]$mailCfg.Password

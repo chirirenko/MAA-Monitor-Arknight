@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'MAA监控配置.ps1')
 $ConfigFile = Get-MonitorConfigPath -ConfigFile $ConfigFile
 $cfg = Get-MonitorConfig -ConfigFile $ConfigFile
+$script:mailReadiness = Get-MailConfigReadiness -ConfigFile (Get-MonitorMailConfigPath -Config $cfg)
+$script:childFailures = @{}
 . (Join-Path $PSScriptRoot 'maa-network-schedule.ps1')
 $Workspace = $cfg.Workspace
 $StateDir = $cfg.StateDir
@@ -83,6 +85,30 @@ function Get-NewestReport([string]$Pattern, [datetime]$Since) {
   return ''
 }
 
+function Get-ChildRestartDelay {
+  param([int]$ConsecutiveFailures, [int]$BaseSeconds = 2, [int]$MaxSeconds = 60)
+  if ($ConsecutiveFailures -lt 1) { return 0 }
+  if ($BaseSeconds -lt 1) { $BaseSeconds = 1 }
+  if ($MaxSeconds -lt $BaseSeconds) { $MaxSeconds = $BaseSeconds }
+  $exponent = [Math]::Min($ConsecutiveFailures - 1, 20)
+  $delay = [Math]::Min([double]$MaxSeconds, [double]$BaseSeconds * [Math]::Pow(2, $exponent))
+  return [int][Math]::Ceiling($delay)
+}
+
+function Get-ChildBackoffPlan {
+  param([double]$RunSeconds, [int]$PreviousFailures, [int]$StableSeconds = 60, [int]$BaseSeconds = 2, [int]$MaxSeconds = 60)
+  if ($RunSeconds -ge $StableSeconds) { $PreviousFailures = 0 }
+  if ($PreviousFailures -lt 0) { $PreviousFailures = 0 }
+  $failures = $PreviousFailures + 1
+  $delay = Get-ChildRestartDelay -ConsecutiveFailures $failures -BaseSeconds $BaseSeconds -MaxSeconds $MaxSeconds
+  return [pscustomobject]@{
+    FailureCount = $failures
+    DelaySeconds = $delay
+    State = 'backoff'
+    Action = ('retry-in-' + $delay + 's')
+  }
+}
+
 $childDefs = [ordered]@{
   'event'  = @{ Script = (Join-Path $PSScriptRoot 'MAA事件监控.ps1'); ReportPattern = 'report_maa_watch_*.txt'; EventType = 'maa-event'; AutoRecover = $true }
   'stall'  = @{ Script = (Join-Path $PSScriptRoot 'MAA停滞监控.ps1'); ReportPattern = 'report_stall_watch_*.txt'; EventType = 'maa-stall'; AutoRecover = $true }
@@ -96,6 +122,15 @@ function Start-Monitor([string]$Name) {
   $def = $childDefs[$Name]
   $log = Join-Path $LogDir ($Name + '.log')
   $err = Join-Path $LogDir ($Name + '.err.log')
+  if ($Name -eq 'inbox' -and -not [bool]$script:mailReadiness.Available) {
+    return [pscustomobject]@{
+      Name = $Name; Proc = $null; StartTime = $null; Log = $log; Err = $err; Def = $def
+      RetryAt = $null; Disabled = $true; DisabledReason = [string]$script:mailReadiness.Message
+      State = 'disabled'; FailureCount = 0
+    }
+  }
+  $failureCount = 0
+  try { if ($script:childFailures.ContainsKey($Name)) { $failureCount = [int]$script:childFailures[$Name] } } catch {}
   $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $def.Script)
   switch ($Name) {
     'event'  { $psArgs += @('-ConfigFile', $ConfigFile, '-IgnoreWindowStart', $cfg.MaintenanceStart, '-IgnoreWindowEnd', $cfg.MaintenanceEnd, '-ReportDir', $Workspace) }
@@ -106,11 +141,13 @@ function Start-Monitor([string]$Name) {
   }
   try {
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
+    # 重定向的 Start-Process 必须在退出前缓存 Handle，否则之后读取 ExitCode 会得到空值。
+    try { $null = $p.Handle } catch {}
     Write-SvcLog ('started monitor ' + $Name + ' pid=' + $p.Id)
-    return [pscustomobject]@{ Name = $Name; Proc = $p; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = $null }
+    return [pscustomobject]@{ Name = $Name; Proc = $p; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = $null; Disabled = $false; DisabledReason = ''; State = 'running'; FailureCount = $failureCount }
   } catch {
     Write-SvcLog ('failed to start ' + $Name + ': ' + $_.Exception.Message)
-    return [pscustomobject]@{ Name = $Name; Proc = $null; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = (Get-Date).AddSeconds(10) }
+    return [pscustomobject]@{ Name = $Name; Proc = $null; StartTime = (Get-Date); Log = $log; Err = $err; Def = $def; RetryAt = (Get-Date).AddSeconds(10); Disabled = $false; DisabledReason = ''; State = 'backoff'; FailureCount = $failureCount }
   }
 }
 
@@ -240,6 +277,8 @@ function Request-Recovery([string]$Type, [string]$Report = '', [int]$Force = 0, 
   $errLog = Join-Path $LogDir 'recover.err.log'
   try {
     $script:recoverProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    # 保留原生句柄，确保恢复进程退出后可读取真实退出码。
+    try { $null = $script:recoverProc.Handle } catch {}
     Add-Event 'auto-recover-start' ('trigger=' + $Type + ' forceLevel=' + $Force + ' report=' + $Report) $Report 'started'
   } catch {
     Add-Event 'auto-recover-start' ('failed: ' + $_.Exception.Message) $Report 'error'
@@ -300,7 +339,13 @@ function Stop-RecoveryWorker {
 function Handle-ChildExit([pscustomobject]$Child, [string]$Name) {
   $def = $Child.Def
   $exitCode = -999
-  try { $exitCode = $Child.Proc.ExitCode } catch {}
+  try {
+    if ($Child.Proc) {
+      [void]$Child.Proc.WaitForExit(1000)
+      $code = $Child.Proc.ExitCode
+      if ($null -ne $code) { $exitCode = [int]$code }
+    }
+  } catch {}
   $report = ''
   if ($def.ReportPattern) { $report = Get-NewestReport $def.ReportPattern $Child.StartTime }
   $triggered = $false
@@ -319,9 +364,8 @@ function Handle-ChildExit([pscustomobject]$Child, [string]$Name) {
     if ($detail) { Add-Event $def.EventType ($Name + ' exit=' + $exitCode + ' ' + $detail) $report '' }
     else { Add-Event $def.EventType ($Name + ' exit=' + $exitCode + ' triggered') $report '' }
     if ($def.AutoRecover) { Request-Recovery $def.EventType $report 0 }
-  } else {
-    Add-Event ($Name + '-exit') ('exit code ' + $exitCode + ' without report') '' 'restart'
   }
+  return [pscustomobject]@{ Triggered = $triggered; ExitCode = $exitCode; Report = $report; Detail = $detail }
 }
 
 # ---- single instance lock ----
@@ -380,6 +424,11 @@ foreach ($n in @($childDefs.Keys)) {
   else { $children[$n] = Start-Monitor $n }
 }
 $script:maxStandby = $initMaxStandby
+if ($children['inbox'] -and $children['inbox'].Disabled) {
+  $disabledDetail = '未启动邮件应答：' + [string]$script:mailReadiness.Message + '；其它监控照常运行。保存邮箱设置后点“保存并重启服务”即可启用。'
+  Add-Event 'inbox-disabled' $disabledDetail '' 'disabled'
+  Write-SvcLog ('inbox responder disabled: ' + [string]$script:mailReadiness.Reason + ' - ' + [string]$script:mailReadiness.Message)
+}
 
 $idleSince = $null
 $missingSince = $null
@@ -408,9 +457,23 @@ function Write-Heartbeat {
   $map = [ordered]@{}
   foreach ($n in @($childDefs.Keys)) {
     $c = $children[$n]
-    $alive = $false; $pn = 0
-    if ($c -and $c.Proc) { try { $alive = -not $c.Proc.HasExited; $pn = $c.Proc.Id } catch {} }
-    $map[$n] = [ordered]@{ pid = $pn; alive = $alive }
+    $alive = $false; $pn = 0; $disabled = $false; $state = 'missing'; $nextRetry = ''
+    if ($c) {
+      try { $disabled = [bool]$c.Disabled } catch {}
+      if ($c.Proc) {
+        try {
+          $alive = -not $c.Proc.HasExited
+          if ($alive) { $pn = [int]$c.Proc.Id }
+        } catch {}
+      }
+      if ($disabled) { $state = 'disabled' }
+      elseif ($alive) { $state = 'running' }
+      elseif ($c.RetryAt) {
+        $state = 'backoff'
+        try { $nextRetry = $c.RetryAt.ToString('yyyy-MM-dd HH:mm:ss') } catch {}
+      } else { $state = 'exited' }
+    } elseif ($script:maxStandby -and $n -ne 'inbox') { $state = 'standby' }
+    $map[$n] = [ordered]@{ pid = $pn; alive = $alive; state = $state; disabled = $disabled; nextRetry = $nextRetry }
   }
   $recAlive = $false
   if ($script:recoverProc) { try { $recAlive = -not $script:recoverProc.HasExited } catch {} }
@@ -425,6 +488,8 @@ function Write-Heartbeat {
     recoveryWrapperPid = $(if ($script:recoverProc) { [int]$script:recoverProc.Id } else { 0 })
     recoveryWorkerPid = $workerPid
     children = $map
+    mailConfigured = [bool]$script:mailReadiness.Available
+    mailMessage = [string]$script:mailReadiness.Message
     maaState = $lastMaaState
     maaAlive = $lastMaaAlive
     networkMode = (Get-NetworkConfig -ConfigFile $ConfigFile).Mode
@@ -487,6 +552,7 @@ while ($true) {
     }
     $c = $children[$n]
     if ($null -eq $c) { $children[$n] = Start-Monitor $n; continue }
+    if ([bool]$c.Disabled) { continue }
     if ($c.RetryAt) {
       if ((Get-Date) -ge $c.RetryAt) { $children[$n] = Start-Monitor $n }
       continue
@@ -494,11 +560,39 @@ while ($true) {
     $ex = $false
     try { $ex = $c.Proc.HasExited } catch { $ex = $true }
     if ($ex) {
-      Handle-ChildExit $c $n
-      if ($n -ne 'inbox' -and ((Test-Path -LiteralPath $MaxLevelFlag) -or $script:maxStandby)) {
-        $children[$n] = $null
+      $exitInfo = Handle-ChildExit $c $n
+      if ($n -eq 'inbox' -and $exitInfo.ExitCode -eq 20) {
+        $c.Disabled = $true
+        $c.DisabledReason = '邮箱配置不可用，邮件应答已禁用'
+        $c.State = 'disabled'
+        $c.RetryAt = $null
+        $children[$n] = $c
+        Add-Event 'inbox-disabled' ('邮件应答未启动：邮箱配置缺失或无效（退出码 20）；其它监控照常运行。请保存邮箱设置并重启服务。') '' 'disabled'
+        Write-SvcLog 'inbox responder exited with configuration-unavailable code 20; disabled until service restart'
+        continue
+      }
+      if ($exitInfo.Triggered) {
+        $script:childFailures[$n] = 0
+        if ($n -ne 'inbox' -and ((Test-Path -LiteralPath $MaxLevelFlag) -or $script:maxStandby)) {
+          $children[$n] = $null
+        } else {
+          $children[$n] = Start-Monitor $n
+        }
       } else {
-        $children[$n] = Start-Monitor $n
+        $now = Get-Date
+        $ranSeconds = 0
+        try { if ($c.StartTime) { $ranSeconds = [Math]::Max(0, ($now - [datetime]$c.StartTime).TotalSeconds) } } catch {}
+        $plan = Get-ChildBackoffPlan -RunSeconds $ranSeconds -PreviousFailures ([int]$script:childFailures[$n])
+        $failures = [int]$plan.FailureCount
+        $delay = [int]$plan.DelaySeconds
+        $script:childFailures[$n] = $failures
+        $c.RetryAt = $now.AddSeconds($delay)
+        $c.State = [string]$plan.State
+        $c.FailureCount = $failures
+        $children[$n] = $c
+        $action = [string]$plan.Action
+        Add-Event ($n + '-exit') ('exit code ' + $exitInfo.ExitCode + ' without report; ran=' + [int]$ranSeconds + 's; consecutiveFailures=' + $failures + '; nextRetry=' + $delay + 's') '' $action
+        Write-SvcLog ('monitor ' + $n + ' exited unexpectedly code=' + $exitInfo.ExitCode + '; restart in ' + $delay + 's (consecutiveFailures=' + $failures + ')')
       }
     }
   }

@@ -309,6 +309,70 @@ function ConvertFrom-ProtectedString {
   return [System.Text.Encoding]::UTF8.GetString($plain)
 }
 
+function Get-MonitorMailConfigPath {
+  param([object]$Config)
+  $path = Join-Path $script:MonitorRoot 'mail-config.json'
+  if ($Config -and $Config.PSObject.Properties['MailConfigFile'] -and $Config.MailConfigFile) {
+    $path = [string]$Config.MailConfigFile
+  }
+  return $path
+}
+
+function Get-MailConfigReadiness {
+  param([string]$ConfigFile = '')
+  if (-not $ConfigFile) { $ConfigFile = Join-Path $script:MonitorRoot 'mail-config.json' }
+  $result = [ordered]@{ Available = $false; Path = $ConfigFile; Reason = ''; Message = '' }
+  if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
+    $result.Reason = 'missing'
+    $result.Message = '未配置邮箱（缺少 mail-config.json）'
+    return [pscustomobject]$result
+  }
+  $raw = ''
+  try { $raw = [System.IO.File]::ReadAllText($ConfigFile, [System.Text.Encoding]::UTF8) } catch {
+    $result.Reason = 'unreadable'
+    $result.Message = '邮箱配置文件无法读取'
+    return [pscustomobject]$result
+  }
+  if ([string]::IsNullOrWhiteSpace($raw)) {
+    $result.Reason = 'empty'
+    $result.Message = '邮箱配置为空'
+    return [pscustomobject]$result
+  }
+  try { $null = $raw | ConvertFrom-Json } catch {
+    $result.Reason = 'invalid-json'
+    $result.Message = '邮箱配置不是有效的 JSON'
+    return [pscustomobject]$result
+  }
+  $mail = $null
+  try { $mail = Get-MailConfig -ConfigFile $ConfigFile } catch {
+    $result.Reason = 'invalid-config'
+    $result.Message = '邮箱配置损坏或授权码无法解密，请重新保存邮箱设置'
+    return [pscustomobject]$result
+  }
+  $missing = New-Object System.Collections.Generic.List[string]
+  if ($null -eq $mail) { $missing.Add('配置') }
+  else {
+    foreach ($name in @('Server', 'User', 'Password')) {
+      $prop = $mail.PSObject.Properties[$name]
+      if (-not $prop -or [string]::IsNullOrWhiteSpace([string]$prop.Value)) { $missing.Add($name) }
+    }
+    $port = 0
+    $portProp = $mail.PSObject.Properties['Port']
+    if (-not $portProp -or -not [int]::TryParse([string]$portProp.Value, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+      $missing.Add('Port')
+    }
+  }
+  if ($missing.Count -gt 0) {
+    $result.Reason = 'incomplete'
+    $result.Message = '邮箱配置不完整：缺少有效的 ' + ($missing -join ', ')
+    return [pscustomobject]$result
+  }
+  $result.Available = $true
+  $result.Reason = 'ready'
+  $result.Message = '邮箱应答已配置'
+  return [pscustomobject]$result
+}
+
 function Get-MailConfig {
   param([string]$ConfigFile = '')
   if (-not $ConfigFile) { $ConfigFile = Join-Path $script:MonitorRoot 'mail-config.json' }

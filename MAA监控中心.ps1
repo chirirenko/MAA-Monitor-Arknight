@@ -89,13 +89,21 @@ function Get-StatusData {
   $childList = @()
   if ($hb -and $hb.children) {
     foreach ($p in $hb.children.PSObject.Properties) {
-      $cp = 0; $ca = $false
+      $cp = 0; $ca = $false; $cd = $false; $cs = ''; $cr = ''
       try {
         $cp = [int]$p.Value.pid
         if ($cp -gt 0) { $gp = Get-Process -Id $cp -ErrorAction SilentlyContinue; if ($gp) { $ca = $true } }
       } catch {}
-      $childList += [pscustomobject]@{ name = $p.Name; pid = $cp; alive = $ca }
+      try { if ($p.Value.PSObject.Properties['disabled']) { $cd = [bool]$p.Value.disabled } } catch {}
+      try { if ($p.Value.PSObject.Properties['state']) { $cs = [string]$p.Value.state } } catch {}
+      try { if ($p.Value.PSObject.Properties['nextRetry']) { $cr = [string]$p.Value.nextRetry } } catch {}
+      $childList += [pscustomobject]@{ name = $p.Name; pid = $cp; alive = $ca; state = $cs; disabled = $cd; nextRetry = $cr }
     }
+  }
+  $mailConfigured = $null; $mailMessage = ''
+  if ($hb -and $hb.PSObject.Properties['mailConfigured']) {
+    $mailConfigured = [bool]$hb.mailConfigured
+    try { $mailMessage = [string]$hb.mailMessage } catch {}
   }
   $maaList = @(Get-Process -Name $cfg.MaaProcessName -ErrorAction SilentlyContinue)
   $maa = $null
@@ -127,6 +135,8 @@ function Get-StatusData {
     recoveryRunning = $recRunning
     recoveryWorkerPid = $(if ($workerLease) { [int]$workerLease.Pid } else { 0 })
     children = $childList
+    mailConfigured = $mailConfigured
+    mailMessage = $mailMessage
     maa = $maa
     maaState = $guiState
     startupTask = $startupTask
@@ -150,8 +160,16 @@ function Show-Status {
   if ($s.children.Count -eq 0) { [void]$lines.Add('监控子进程: (无心跳数据)') }
   foreach ($c in $s.children) {
     $cs = 'alive pid=' + $c.pid
-    if (-not $c.alive) { $cs = 'DEAD pid=' + $c.pid }
+    if ($c.disabled -or $c.state -eq 'disabled') { $cs = '已禁用（邮箱未配置或配置无效，不重启）' }
+    elseif ($c.alive) { $cs = 'alive pid=' + $c.pid }
+    elseif ($c.state -eq 'backoff') { $cs = '异常退出，等待重试 ' + $c.nextRetry }
+    elseif ($c.state -eq 'standby') { $cs = '满级待机' }
+    else { $cs = 'DEAD pid=' + $c.pid }
     [void]$lines.Add('  监控 ' + $c.name + ': ' + $cs)
+  }
+  if ($null -ne $s.mailConfigured -and -not [bool]$s.mailConfigured) {
+    [void]$lines.Add('邮件应答: 已禁用（' + $s.mailMessage + '）；其它监控照常运行')
+    [void]$lines.Add('          需要邮件远程指令时，请在“邮箱设置”保存并重启服务。')
   }
   if ($s.maa) { [void]$lines.Add('MAA: pid=' + $s.maa.pid + ' 响应=' + $s.maa.responding + ' GUI状态=' + $s.maaState + ' 窗口=' + $s.maa.title) }
   else { [void]$lines.Add('MAA: 未运行') }

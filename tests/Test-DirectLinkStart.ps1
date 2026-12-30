@@ -44,7 +44,7 @@ Assert-ParseClean $takeoverPath 'recovery worker'
 
 $start = $worker.IndexOf("  # v1.2.1：停用")
 $tail = $worker.IndexOf("  if (-not `$result.success) {", $start)
-Assert-True ($start -ge 0 -and $tail -gt $start) 'worker has one unconditional direct-start block followed by the common result tail'
+Assert-True ($start -ge 0 -and $tail -gt $start) 'worker has one direct-start block followed by the common result tail'
 if ($start -ge 0 -and $tail -gt $start) {
   $direct = $worker.Substring($start, $tail - $start)
   Assert-Equal ([regex]::Matches($direct, "mode = 'direct-link-start'")).Count 1 'direct path records its own mode exactly once'
@@ -52,15 +52,28 @@ if ($start -ge 0 -and $tail -gt $start) {
   Assert-True ($direct -match '\$clicked = Click-MaaButton') 'direct path clicks the normal MAA Link Start button'
   Assert-True ($direct -match 'Wait-MaaTaskStarted -Pos \$pos -TimeoutSec 45') 'direct path confirms a real started task'
   Assert-True ($direct -match '\$result\.success = \$true') 'direct path sets success only after confirmation'
-  Assert-True ($direct -notmatch 'Invoke-GameToMainMenu|Get-GameScreenState|Send-GameEsc|Restart-GameApp|restart-game|\$Trigger\s*-') 'direct path never invokes game-side navigation, focuses the emulator for ESC/BACK, or restarts the game'
+  # Upstream v19 adds one explicitly guarded exception: after repeated no-progress errors,
+  # only the scheduler's maa-repeat-error trigger performs a deliberate L3 restart.
+  $l3Pattern = "if \(\`$Trigger -eq 'maa-repeat-error'\) \{(?s:.*?)\r?\n  \}"
+  $l3Matches = [regex]::Matches($direct, $l3Pattern)
+  Assert-Equal $l3Matches.Count 1 'exactly one guarded repeated-no-progress repeat-error branch exists'
+  $ordinary = $direct
+  if ($l3Matches.Count -eq 1) {
+    $l3 = $l3Matches[0].Value
+    $ordinary = $direct.Remove($l3Matches[0].Index, $l3Matches[0].Length)
+    Assert-True ($l3 -match "mode = 'l3-restart'" -and $l3 -match 'Restart-GameApp' -and $l3 -match 'Restart-MaaApp' -and $l3 -match 'Assert-RecoveryActive') 'repeat-error branch records its mode, restarts game then MAA, and keeps cancellation checks'
+    Assert-True ($l3.IndexOf('Restart-GameApp') -lt $l3.IndexOf('Restart-MaaApp')) 'repeat-error branch restarts the game before MAA'
+  }
+  Assert-True ($ordinary -notmatch 'Invoke-GameToMainMenu|Get-GameScreenState|Send-GameEsc|Restart-GameApp|restart-game|\$Trigger\s*-') 'ordinary direct path never invokes game-side navigation, focuses the emulator for ESC/BACK, or restarts the game'
+  Assert-True ($ordinary -notmatch "maa-repeat-error") 'the repeat-error trigger is handled only by its explicit exception branch'
   Assert-True ($direct -notmatch 'RunTaskOnce|RunOnce|single-run|single_run|Get-MaaRoguelikeResumePlan|takeover_resume_roguelike') 'direct path does not use MAA single-run automation'
-  Assert-True ($direct -notmatch '\$directLinkStartTriggers|contains \$Trigger') 'direct path is unconditional for every recovery/manual/email trigger'
+  Assert-True ($ordinary -notmatch '\$directLinkStartTriggers|contains \$Trigger') 'ordinary direct path is not selected by an allow-list of triggers'
   Assert-True ($direct -match "actions\.Add\('start-MAA'\)" -and $direct -match '\$maaProc = Start-MaaApp') 'missing MAA window is started directly'
   Assert-True ($direct -match "actions\.Add\('stop-running-task'\)" -and $direct -match "actions\.Add\('stop-failed-restart-MAA'\)") 'running MAA is stopped first and only restarts when it will not idle'
   Assert-True ($direct.IndexOf('stop-running-task') -lt $direct.IndexOf("actions.Add('click-link-start')")) 'running task is stopped before clicking the shared Link Start button'
-  Assert-True ($direct -match 'Wait-RecoverySleep 2000' -and $direct -match 'AddSeconds\(70\)' -and $direct -notmatch 'Wait-RecoverySleep 6000') 'direct path has bounded idle wait and no old six-second pre-click delay'
-  Assert-True ($direct -notmatch 'Invoke-GameToMainMenu') 'direct path never qualifies clicking on OCR menu confirmation'
-  Assert-True ($direct -match "result\.error = 'maa-start-not-confirmed'" -and $direct -match "result\.error = 'maa-not-idle'") 'unconfirmed starts and failed idle transitions fail closed'
+  Assert-True ($ordinary -match 'Wait-RecoverySleep 2000' -and $ordinary -match 'AddSeconds\(70\)' -and $ordinary -notmatch 'Wait-RecoverySleep 6000') 'ordinary direct path has bounded idle wait and no old six-second pre-click delay'
+  Assert-True ($ordinary -notmatch 'Invoke-GameToMainMenu') 'ordinary direct path never qualifies clicking on OCR menu confirmation'
+  Assert-True ($ordinary -match "result\.error = 'maa-start-not-confirmed'" -and $ordinary -match "result\.error = 'maa-not-idle'") 'unconfirmed starts and failed idle transitions fail closed'
 }
 $tailAt = $worker.IndexOf('if (-not $result.success) {')
 $histAt = $worker.IndexOf('$entry = [ordered]@{')
